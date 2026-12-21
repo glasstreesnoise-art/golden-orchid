@@ -153,14 +153,15 @@ void DrumSynth::processBlock (float* outL, float* outR, float* echoSendL, float*
             mixR = dsp::tapeSaturate (mixR, params.drive * 0.9f);
         }
 
-        // Built-in compact drum room reverb
+        // Built-in compact drum room reverb (sample-rate independent damping)
         if (params.reverb > 0.01f)
         {
             const float fb = 0.52f;
+            const float dampCoeff = 1.0f - std::exp (-dsp::kTwoPiF * 3100.0f / srF_);
             const float rl = roomL_[rPosL_];
             const float rr = roomR_[rPosR_];
-            rLpL_ += 0.35f * (rl - rLpL_);
-            rLpR_ += 0.35f * (rr - rLpR_);
+            rLpL_ += dampCoeff * (rl - rLpL_);
+            rLpR_ += dampCoeff * (rr - rLpR_);
             roomL_[rPosL_] = sendRev * 0.6f + rLpR_ * fb;
             roomR_[rPosR_] = sendRev * 0.6f + rLpL_ * fb;
             if (++rPosL_ >= kRoomLenL) rPosL_ = 0;

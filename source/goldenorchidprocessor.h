@@ -41,10 +41,12 @@ private:
     double lastHostBpm_ {110.0};
     int32_t samplesSinceTelemetry_ {0};
 
-    // Pending single note triggers from GUI mini-keyboard (atomic, real-time safe)
+    // Pending triggers from GUI (atomic, real-time safe, immune to parameter coalescing)
     std::atomic<int32_t> pendingGuiNoteOn_ {-1};
     std::atomic<int32_t> pendingGuiNoteOff_ {-1};
     std::atomic<bool> pendingGuiPanic_ {false};
+    std::atomic<bool> pendingGuiLoopUndo_ {false};
+    std::atomic<bool> pendingGuiLoopClear_ {false};
 };
 
 } // namespace GoldenOrchid

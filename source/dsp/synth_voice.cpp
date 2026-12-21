@@ -296,8 +296,9 @@ float PolySynthEngine::renderReed (SynthVoice& v, const SynthParams& params, flo
     if (v.phase2 >= 1.0f) v.phase2 -= 1.0f;
     const float bell = std::sin (v.phase2 * dsp::kTwoPiF) * (0.08f + params.tone * 0.22f) * (envM * envM * envM) * v.velocity;
 
-    // Felt hammer strike noise burst (~8 ms)
-    v.hammerEnv *= 0.992f;
+    // Felt hammer strike noise burst (~7 ms, sample-rate independent)
+    const float hammerDecay = std::exp (-1.0f / (0.007f * srF_));
+    v.hammerEnv *= hammerDecay;
     const float hammer = rng_.nextBipolar () * v.hammerEnv * (0.09f + params.tone * 0.14f) * v.velocity;
 
     float sig = (h1 * 0.78f + h2 + h3 + bell + hammer);

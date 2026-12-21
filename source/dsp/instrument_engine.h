@@ -34,7 +34,15 @@ public:
     // Parameter management (normalized [0..1])
     void setParameter (uint32_t paramId, double normValue) noexcept;
     double getParameter (uint32_t paramId) const noexcept;
+    void setPresetIndexSilently (int index) noexcept;
     void loadFactoryPreset (int index) noexcept;
+
+    // Host tempo context (call before handleNoteOn/setParameter/processBlock)
+    void setHostTempoContext (double hostBpm) noexcept;
+
+    // Momentary real-time actions (immune to parameter queue coalescing)
+    void triggerLoopUndo () noexcept { looper_.undo (); }
+    void triggerLoopClear () noexcept { looper_.clear (); }
 
     // MIDI event input (sampleOffset relative to current block start)
     void handleNoteOn (int pitch, float velocity, int32_t sampleOffset = 0) noexcept;
@@ -56,6 +64,13 @@ public:
 private:
     static constexpr int kMaxParamId = 128;
     static constexpr int kScratchSize = 2048;
+    static constexpr int kSubBlockSize = 64;
+
+    double effectiveBpm () const noexcept;
+    void updateDirectChordSnapshot (int lastPitch) noexcept;
+    void renderSubBlock (float* outL, float* outR, int n,
+                         double effBpm, bool hostPlaying,
+                         float& blockPeakL, float& blockPeakR) noexcept;
 
     HarmonyParams readHarmonyParams () const noexcept;
     PerfParams readPerfParams (double effectiveBpm) const noexcept;
@@ -71,6 +86,7 @@ private:
                           const SynthParams& sp, const BassSynthParams& bp) noexcept;
 
     double sampleRate_ {44100.0};
+    double hostBpm_ {110.0};
     std::array<double, kMaxParamId> params_ {};
 
     // Music modules
@@ -96,6 +112,7 @@ private:
     int heldRoot_ {-1};
     int heldNoteCount_ {0};
     std::array<uint8_t, 128> directHeld_ {};
+    int lastDirectBassPitch_ {-1};
     int lastLoopTriggerRoot_ {-1};
     bool prevLatch_ {false};
     bool prevUndo_ {false};

@@ -34,6 +34,8 @@ public:
     void applyPresetFromGui (int presetIndex);
     void sendGuiNote (int pitch, bool isOn);
     void sendGuiPanic ();
+    void sendGuiLoopUndo ();
+    void sendGuiLoopClear ();
     void copyTelemetry (UiTelemetry& out) const noexcept;
     void unregisterView (GoldenOrchidView* view) noexcept;
 

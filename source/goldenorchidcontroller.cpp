@@ -349,6 +349,28 @@ void Controller::sendGuiPanic ()
 }
 
 //------------------------------------------------------------------------
+void Controller::sendGuiLoopUndo ()
+{
+    if (auto* msg = allocateMessage ())
+    {
+        msg->setMessageID ("GuiLoopUndo");
+        sendMessage (msg);
+        msg->release ();
+    }
+}
+
+//------------------------------------------------------------------------
+void Controller::sendGuiLoopClear ()
+{
+    if (auto* msg = allocateMessage ())
+    {
+        msg->setMessageID ("GuiLoopClear");
+        sendMessage (msg);
+        msg->release ();
+    }
+}
+
+//------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Controller::notify (Steinberg::Vst::IMessage* message)
 {
     if (message && message->getMessageID () && std::strcmp (message->getMessageID (), "Telemetry") == 0)
@@ -360,8 +382,18 @@ Steinberg::tresult PLUGIN_API Controller::notify (Steinberg::Vst::IMessage* mess
             if (attrs->getBinary ("data", ptr, size) == Steinberg::kResultOk &&
                 ptr != nullptr && size == sizeof (UiTelemetry))
             {
-                std::lock_guard<std::mutex> lock (telemetryMutex_);
-                std::memcpy (&telemetry_, ptr, sizeof (UiTelemetry));
+                uint8_t loopState = 0;
+                {
+                    std::lock_guard<std::mutex> lock (telemetryMutex_);
+                    std::memcpy (&telemetry_, ptr, sizeof (UiTelemetry));
+                    loopState = telemetry_.loopState;
+                }
+                // Mirror auto-wrap transitions (e.g. Rec -> Play) without firing performEdit back to Processor
+                const double syncedLoopNorm = stepToNorm (static_cast<int32_t> (loopState & 3u), 3);
+                if (normToStep (getParamNormalized (kLoopStateId), 3) != static_cast<int32_t> (loopState & 3u))
+                {
+                    EditController::setParamNormalized (kLoopStateId, syncedLoopNorm);
+                }
             }
         }
         return Steinberg::kResultOk;

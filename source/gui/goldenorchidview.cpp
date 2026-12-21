@@ -58,7 +58,7 @@ double getDefaultNorm (uint32_t paramId)
     return 0.5;
 }
 
-const char* formatParamValue (uint32_t paramId, double norm, char* buf, int size)
+const char* formatParamValue (uint32_t paramId, double norm, char* buf, int size, bool echoSync = true)
 {
     switch (paramId)
     {
@@ -80,7 +80,7 @@ const char* formatParamValue (uint32_t paramId, double norm, char* buf, int size
             return s[normToStep (norm, 3)];
         }
         case kOctaveShiftId:
-            std::snprintf (buf, static_cast<size_t> (size), "%+d", normToStep (norm, 4) - 2);
+            std::snprintf (buf, static_cast<size_t> (size), "OCT %+d", normToStep (norm, 4) - 2);
             return buf;
         case kMidiVelCurveId:
         {
@@ -109,6 +109,13 @@ const char* formatParamValue (uint32_t paramId, double norm, char* buf, int size
         }
         case kSynthEngineId:
             return synthEngineName (normToStep (norm, 3));
+        case kSynthCutoffId:
+        {
+            const float hz = 90.0f * std::pow (13500.0f / 90.0f, static_cast<float> (std::clamp (norm, 0.0, 1.0)));
+            if (hz >= 1000.0f) std::snprintf (buf, static_cast<size_t> (size), "%.1fkHz", hz * 0.001f);
+            else               std::snprintf (buf, static_cast<size_t> (size), "%.0fHz", hz);
+            return buf;
+        }
         case kBassModeId:
             return bassModeName (normToStep (norm, 4));
         case kBassPresetId:
@@ -121,6 +128,13 @@ const char* formatParamValue (uint32_t paramId, double norm, char* buf, int size
         case kBassOctaveId:
             std::snprintf (buf, static_cast<size_t> (size), "%d OCT", normToStep (norm, 2) - 2);
             return buf;
+        case kBassCutoffId:
+        {
+            const float hz = 55.0f * std::pow (5200.0f / 55.0f, static_cast<float> (std::clamp (norm, 0.0, 1.0)));
+            if (hz >= 1000.0f) std::snprintf (buf, static_cast<size_t> (size), "%.1fkHz", hz * 0.001f);
+            else               std::snprintf (buf, static_cast<size_t> (size), "%.0fHz", hz);
+            return buf;
+        }
         case kLoopLengthId:
         {
             static constexpr const char* s[4] = {"1 BAR", "2 BARS", "4 BARS", "8 BARS"};
@@ -142,6 +156,19 @@ const char* formatParamValue (uint32_t paramId, double norm, char* buf, int size
             return tapeModeName (normToStep (norm, 3));
         case kEchoHeadModeId:
             return TapeEcho::headComboName (normToStep (norm, 10));
+        case kEchoTimeId:
+            if (echoSync)
+            {
+                static constexpr const char* s[8] = {"1/32", "1/16", "1/12", "1/8", "1/8D", "1/4", "1/4D", "1/2"};
+                const int idx = std::clamp (static_cast<int> (std::clamp (norm, 0.0, 1.0) * 7.99), 0, 7);
+                return s[idx];
+            }
+            else
+            {
+                const float ms = 45.0f * std::pow (1250.0f / 45.0f, static_cast<float> (std::clamp (norm, 0.0, 1.0)));
+                std::snprintf (buf, static_cast<size_t> (size), "%.0fms", ms);
+                return buf;
+            }
         default:
             std::snprintf (buf, static_cast<size_t> (size), "%d%%", static_cast<int> (norm * 100.0 + 0.5));
             return buf;
@@ -252,6 +279,8 @@ Steinberg::tresult PLUGIN_API GoldenOrchidView::attached (void* parent, Steinber
 //------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API GoldenOrchidView::removed ()
 {
+    dragIdx_ = -1;
+    pressedKey_ = -1;
     if (hwnd_)
     {
         KillTimer (hwnd_, kTimerId);
@@ -265,11 +294,15 @@ Steinberg::tresult PLUGIN_API GoldenOrchidView::removed ()
 //------------------------------------------------------------------------
 bool GoldenOrchidView::initGraphics ()
 {
+    if (!hwnd_) return false;
     if (FAILED (D2D1CreateFactory (D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2dFactory_)))
         return false;
 
     D2D1_SIZE_U sz = D2D1::SizeU (kWidth, kHeight);
     D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties ();
+    // Force 1:1 DIP-to-pixel mapping so 125%/150%/200% Windows scaling never clips the editor
+    rtProps.dpiX = 96.0f;
+    rtProps.dpiY = 96.0f;
     D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties (hwnd_, sz);
     if (FAILED (d2dFactory_->CreateHwndRenderTarget (rtProps, hwndProps, &rt_)))
         return false;
@@ -323,15 +356,15 @@ void GoldenOrchidView::rebuildControls ()
         return D2D1::RectF (x, y, x + w, y + h);
     };
 
-    // --- TOP HEADER BAR (y: 12..64) ---
+    // --- TOP HEADER BAR (y: 18..68) ---
     controls_.push_back ({CtrlKind::ActionBtn, rc (320, 22, 30, 32), kPresetId, -1, "<"});
     controls_.push_back ({CtrlKind::ActionBtn, rc (560, 22, 30, 32), kPresetId, +1, ">"});
-    controls_.push_back ({CtrlKind::Knob,      rc (640, 14, 52, 50), kBpmId, 0, "TEMPO"});
+    controls_.push_back ({CtrlKind::Knob,      rc (610, 19, 86, 46), kBpmId, 1, "TEMPO"});
     controls_.push_back ({CtrlKind::Toggle,    rc (708, 22, 60, 32), kHostSyncId, 0, "SYNC"});
     controls_.push_back ({CtrlKind::ActionBtn, rc (780, 22, 62, 32), kPanicId, 0, "PANIC"});
-    controls_.push_back ({CtrlKind::Knob,      rc (864, 14, 52, 50), kGainId, 0, "MASTER"});
+    controls_.push_back ({CtrlKind::Knob,      rc (850, 19, 86, 46), kGainId, 1, "MASTER"});
 
-    // --- HERO PERFORMANCE BAY (y: 78..330) ---
+    // --- HERO PERFORMANCE BAY (y: 78..328) ---
     // Left: Chord Matrix (2 rows + Auto + Scale)
     controls_.push_back ({CtrlKind::Toggle,       rc (28,  104, 56, 30), kKeyModeId, 0, "KEY"});
     controls_.push_back ({CtrlKind::CycleBtn,     rc (90,  104, 56, 30), kKeyRootId, 11, "ROOT"});
@@ -378,16 +411,16 @@ void GoldenOrchidView::rebuildControls ()
     }
 
     // Right: Signature Giant Voicing Dial + Performance Mode controls
-    controls_.push_back ({CtrlKind::BigDial,  rc (800, 96,  112, 114), kVoicingDialId, 0, "VOICING DIAL"});
-    controls_.push_back ({CtrlKind::CycleBtn, rc (932, 108, 150, 30),  kPerfModeId, 5, "PERF MODE"});
-    controls_.push_back ({CtrlKind::CycleBtn, rc (932, 146, 72,  28),  kPerfRateId, 7, "RATE"});
-    controls_.push_back ({CtrlKind::CycleBtn, rc (1010,146, 72,  28),  kPerfDirectionId, 3, "DIR"});
-    controls_.push_back ({CtrlKind::Knob,     rc (936, 186, 66,  66),  kPerfAmountId, 0, "AMOUNT"});
-    controls_.push_back ({CtrlKind::Knob,     rc (1012,186, 66,  66),  kPerfSwingId, 0, "SWING"});
-    controls_.push_back ({CtrlKind::CycleBtn, rc (804, 224, 112, 28),  kPerfPatternId, 11, "PATTERN"});
-    controls_.push_back ({CtrlKind::Toggle,   rc (804, 260, 112, 28),  kPerfOctavesId, 0, "2 OCTAVE"});
-    controls_.push_back ({CtrlKind::Toggle,   rc (932, 260, 150, 28),  kPerfLockId, 0, "PERF LOCK"});
-    controls_.push_back ({CtrlKind::CycleBtn, rc (804, 294, 278, 24),  kOctaveShiftId, 4, "OCTAVE SHIFT"});
+    controls_.push_back ({CtrlKind::BigDial,  rc (800, 90,  112, 114), kVoicingDialId, 0, "VOICING DIAL"});
+    controls_.push_back ({CtrlKind::CycleBtn, rc (932, 92,  150, 28),  kPerfModeId, 5, "PERF MODE"});
+    controls_.push_back ({CtrlKind::CycleBtn, rc (932, 128, 72,  26),  kPerfRateId, 7, "RATE"});
+    controls_.push_back ({CtrlKind::CycleBtn, rc (1010,128, 72,  26),  kPerfDirectionId, 3, "DIR"});
+    controls_.push_back ({CtrlKind::Knob,     rc (936, 162, 66,  72),  kPerfAmountId, 0, "AMOUNT"});
+    controls_.push_back ({CtrlKind::Knob,     rc (1012,162, 66,  72),  kPerfSwingId, 0, "SWING"});
+    controls_.push_back ({CtrlKind::CycleBtn, rc (804, 222, 112, 26),  kPerfPatternId, 11, "PATTERN"});
+    controls_.push_back ({CtrlKind::Toggle,   rc (804, 256, 112, 26),  kPerfOctavesId, 0, "2 OCTAVE"});
+    controls_.push_back ({CtrlKind::Toggle,   rc (932, 256, 150, 26),  kPerfLockId, 0, "PERF LOCK"});
+    controls_.push_back ({CtrlKind::CycleBtn, rc (804, 290, 278, 26),  kOctaveShiftId, 4, "OCTAVE SHIFT"});
 
     // --- TAB BAR (y: 342..376) ---
     static constexpr const char* kTabNames[4] = {
@@ -429,27 +462,27 @@ void GoldenOrchidView::rebuildControls ()
     }
     else if (activeTab_ == 1) // GOLDEN TAPE ECHO
     {
-        controls_.push_back ({CtrlKind::Toggle,   rc (42,  424, 88, 30),  kEchoEnableId, 0, "ECHO ON"});
-        controls_.push_back ({CtrlKind::CycleBtn, rc (140, 424, 152, 30), kEchoModeId, 3, "TAPE MODE"});
-        controls_.push_back ({CtrlKind::CycleBtn, rc (302, 424, 168, 30), kEchoHeadModeId, 10, "HEAD COMBO"});
-        controls_.push_back ({CtrlKind::Toggle,   rc (480, 424, 82, 30),  kEchoSyncId, 0, "SYNC"});
-        controls_.push_back ({CtrlKind::Toggle,   rc (572, 424, 88, 30),  kEchoLockId, 0, "FX LOCK"});
+        controls_.push_back ({CtrlKind::Toggle,   rc (42,  408, 88, 30),  kEchoEnableId, 0, "ECHO ON"});
+        controls_.push_back ({CtrlKind::CycleBtn, rc (140, 408, 152, 30), kEchoModeId, 3, "TAPE MODE"});
+        controls_.push_back ({CtrlKind::CycleBtn, rc (302, 408, 168, 30), kEchoHeadModeId, 10, "HEAD COMBO"});
+        controls_.push_back ({CtrlKind::Toggle,   rc (480, 408, 82, 30),  kEchoSyncId, 0, "SYNC"});
+        controls_.push_back ({CtrlKind::Toggle,   rc (572, 408, 88, 30),  kEchoLockId, 0, "FX LOCK"});
 
         // Tape echo knobs row (below controls, right side has spinning reels!)
-        controls_.push_back ({CtrlKind::Knob, rc (42,  482, 74, 76), kEchoTimeId, 0, "TIME"});
-        controls_.push_back ({CtrlKind::Knob, rc (128, 482, 74, 76), kEchoFeedbackId, 0, "REPEATS"});
-        controls_.push_back ({CtrlKind::Knob, rc (214, 482, 74, 76), kEchoSatId, 0, "SATURATE"});
-        controls_.push_back ({CtrlKind::Knob, rc (300, 482, 74, 76), kEchoWearId, 0, "WEAR"});
-        controls_.push_back ({CtrlKind::Knob, rc (386, 482, 74, 76), kEchoWowId, 0, "WOW"});
-        controls_.push_back ({CtrlKind::Knob, rc (472, 482, 74, 76), kEchoFlutterId, 0, "FLUTTER"});
-        controls_.push_back ({CtrlKind::Knob, rc (558, 482, 74, 76), kEchoMixId, 0, "ECHO MIX"});
+        controls_.push_back ({CtrlKind::Knob, rc (42,  450, 74, 74), kEchoTimeId, 0, "TIME"});
+        controls_.push_back ({CtrlKind::Knob, rc (128, 450, 74, 74), kEchoFeedbackId, 0, "REPEATS"});
+        controls_.push_back ({CtrlKind::Knob, rc (214, 450, 74, 74), kEchoSatId, 0, "SATURATE"});
+        controls_.push_back ({CtrlKind::Knob, rc (300, 450, 74, 74), kEchoWearId, 0, "WEAR"});
+        controls_.push_back ({CtrlKind::Knob, rc (386, 450, 74, 74), kEchoWowId, 0, "WOW"});
+        controls_.push_back ({CtrlKind::Knob, rc (472, 450, 74, 74), kEchoFlutterId, 0, "FLUTTER"});
+        controls_.push_back ({CtrlKind::Knob, rc (558, 450, 74, 74), kEchoMixId, 0, "ECHO MIX"});
 
         // Bottom strip: stereo spread, hiss + Plate Reverb
-        controls_.push_back ({CtrlKind::Knob, rc (42,  568, 72, 72), kEchoSpreadId, 0, "SPREAD"});
-        controls_.push_back ({CtrlKind::Knob, rc (128, 568, 72, 72), kEchoHissId, 0, "HISS"});
-        controls_.push_back ({CtrlKind::Knob, rc (272, 568, 72, 72), kReverbMixId, 0, "REV MIX"});
-        controls_.push_back ({CtrlKind::Knob, rc (358, 568, 72, 72), kReverbDecayId, 0, "REV DECAY"});
-        controls_.push_back ({CtrlKind::Knob, rc (444, 568, 72, 72), kReverbDampId, 0, "REV DAMP"});
+        controls_.push_back ({CtrlKind::Knob, rc (42,  560, 74, 74), kEchoSpreadId, 0, "SPREAD"});
+        controls_.push_back ({CtrlKind::Knob, rc (128, 560, 74, 74), kEchoHissId, 0, "HISS"});
+        controls_.push_back ({CtrlKind::Knob, rc (272, 560, 74, 74), kReverbMixId, 0, "REV MIX"});
+        controls_.push_back ({CtrlKind::Knob, rc (358, 560, 74, 74), kReverbDecayId, 0, "REV DECAY"});
+        controls_.push_back ({CtrlKind::Knob, rc (444, 560, 74, 74), kReverbDampId, 0, "REV DAMP"});
     }
     else if (activeTab_ == 2) // LOOPER & DRUMS
     {
@@ -530,9 +563,40 @@ void GoldenOrchidView::drawText (const char* text, const D2D1_RECT_F& r, IDWrite
 //------------------------------------------------------------------------
 void GoldenOrchidView::drawKnob (const Control& c, double normVal, bool big)
 {
+    const bool compact = (!big && c.extra == 1);
+    const bool echoSync = controller_ && (controller_->getParamNormalized (kEchoSyncId) >= 0.5);
+
+    if (compact)
+    {
+        const float cx = c.rect.left + 20.0f;
+        const float cy = 0.5f * (c.rect.top + c.rect.bottom);
+        const float rad = 14.0f;
+
+        setColor (0x0A0C0F, 1.0f);
+        rt_->FillEllipse (D2D1::Ellipse (D2D1::Point2F (cx, cy), rad + 3.0f, rad + 3.0f), brush_);
+        setColor (0x2B3038, 1.0f);
+        rt_->FillEllipse (D2D1::Ellipse (D2D1::Point2F (cx, cy), rad, rad), brush_);
+        setColor (kColGoldMid, 0.9f);
+        rt_->DrawEllipse (D2D1::Ellipse (D2D1::Point2F (cx, cy), rad, rad), brush_, 1.4f);
+
+        const float ang = (-2.35619f + static_cast<float> (normVal) * 4.71239f) - 1.57079f;
+        setColor (kColGoldBright, 1.0f);
+        rt_->DrawLine (D2D1::Point2F (cx + std::cos (ang) * 3.0f, cy + std::sin (ang) * 3.0f),
+                       D2D1::Point2F (cx + std::cos (ang) * (rad - 2.5f), cy + std::sin (ang) * (rad - 2.5f)),
+                       brush_, 2.0f);
+
+        drawText (c.label, D2D1::RectF (cx + rad + 6.0f, cy - 14.0f, c.rect.right + 4.0f, cy),
+                  fmtSmall_, kColTextMuted, 1.0f, DWRITE_TEXT_ALIGNMENT_LEADING);
+        char valBuf[32];
+        const char* vStr = formatParamValue (c.paramId, normVal, valBuf, sizeof (valBuf), echoSync);
+        drawText (vStr, D2D1::RectF (cx + rad + 6.0f, cy, c.rect.right + 4.0f, cy + 14.0f),
+                  fmtValue_, kColGoldBright, 0.95f, DWRITE_TEXT_ALIGNMENT_LEADING);
+        return;
+    }
+
     const float cx = 0.5f * (c.rect.left + c.rect.right);
     const float cy = c.rect.top + (big ? 46.0f : 26.0f);
-    const float rad = big ? 40.0f : 19.0f;
+    const float rad = big ? 36.0f : 19.0f;
 
     // Outer recessed ring
     setColor (0x0A0C0F, 1.0f);
@@ -545,7 +609,7 @@ void GoldenOrchidView::drawKnob (const Control& c, double normVal, bool big)
         const float tn = static_cast<float> (t) / static_cast<float> (ticks - 1);
         const float ang = (-2.35619f + tn * 4.71239f) - 1.57079f;
         const float r1 = rad + 5.5f;
-        const float r2 = rad + (big ? 11.0f : 8.5f);
+        const float r2 = rad + (big ? 10.5f : 8.5f);
         const bool lit = tn <= static_cast<float> (normVal) + 0.02f;
         setColor (lit ? kColGoldBright : 0x3D424B, 1.0f);
         rt_->DrawLine (D2D1::Point2F (cx + std::cos (ang) * r1, cy + std::sin (ang) * r1),
@@ -562,7 +626,7 @@ void GoldenOrchidView::drawKnob (const Control& c, double normVal, bool big)
     if (big)
     {
         setColor (0x1B1712, 0.9f);
-        rt_->FillEllipse (D2D1::Ellipse (D2D1::Point2F (cx, cy), rad - 10.0f, rad - 10.0f), brush_);
+        rt_->FillEllipse (D2D1::Ellipse (D2D1::Point2F (cx, cy), rad - 9.0f, rad - 9.0f), brush_);
     }
 
     // Indicator needle
@@ -573,14 +637,16 @@ void GoldenOrchidView::drawKnob (const Control& c, double normVal, bool big)
                    brush_, big ? 3.2f : 2.3f);
 
     // Label below
-    const D2D1_RECT_F lRect = D2D1::RectF (c.rect.left - 8.0f, cy + rad + (big ? 10.0f : 7.0f),
-                                           c.rect.right + 8.0f, c.rect.bottom + 8.0f);
+    const float labelTop = cy + rad + (big ? 12.0f : 9.0f);
+    const D2D1_RECT_F lRect = D2D1::RectF (c.rect.left - 8.0f, labelTop,
+                                           c.rect.right + 8.0f, labelTop + 13.0f);
     drawText (c.label, lRect, fmtSmall_, kColTextMuted, 1.0f);
 
     char valBuf[32];
-    const char* vStr = formatParamValue (c.paramId, normVal, valBuf, sizeof (valBuf));
-    const D2D1_RECT_F vRect = D2D1::RectF (c.rect.left - 8.0f, cy + rad + (big ? 24.0f : 19.0f),
-                                           c.rect.right + 8.0f, c.rect.bottom + 20.0f);
+    const char* vStr = formatParamValue (c.paramId, normVal, valBuf, sizeof (valBuf), echoSync);
+    const float valTop = labelTop + 13.0f;
+    const D2D1_RECT_F vRect = D2D1::RectF (c.rect.left - 8.0f, valTop,
+                                           c.rect.right + 8.0f, valTop + 14.0f);
     drawText (vStr, vRect, fmtValue_, big ? kColAmberOled : kColGoldBright, 0.95f);
 }
 
@@ -737,7 +803,7 @@ void GoldenOrchidView::paint ()
         drawTapeReel (794.0f, 512.0f, 56.0f, reelAngle_, telemetry_.echoActivity);
         drawTapeReel (984.0f, 512.0f, 56.0f, reelAngle_ * 0.96f, telemetry_.echoActivity);
 
-        drawText ("REVERB (PLATE / SPRING)", D2D1::RectF (266, 548, 524, 566), fmtSmall_, kColGoldBright, 0.85f, DWRITE_TEXT_ALIGNMENT_LEADING);
+        drawText ("REVERB (PLATE / SPRING)", D2D1::RectF (266, 540, 524, 556), fmtSmall_, kColGoldBright, 0.85f, DWRITE_TEXT_ALIGNMENT_LEADING);
     }
     else if (activeTab_ == 2)
     {
@@ -812,7 +878,7 @@ void GoldenOrchidView::paint ()
             case CtrlKind::ActionBtn:
             {
                 bool active = false;
-                if (c.paramId == kLoopStateId) active = (normToStep (val, 3) == c.extra);
+                if (c.paramId == kLoopStateId) active = ((telemetry_.loopState & 3u) == static_cast<uint8_t> (c.extra));
                 fillRoundRect (c.rect, 5.0f, active ? (c.extra == 2 ? kColCoral : kColGoldMid) : kColBtnBg);
                 strokeRoundRect (c.rect, 5.0f, active ? kColGoldBright : kColGoldDim, 1.2f);
                 drawText (c.label, c.rect, fmtBtn_, active ? 0x12100D : kColTextLight, 1.0f);
@@ -973,10 +1039,13 @@ void GoldenOrchidView::onMouseDown (float x, float y)
             {
                 controller_->sendGuiPanic ();
             }
-            else if (c.paramId == kLoopUndoId || c.paramId == kLoopClearId)
+            else if (c.paramId == kLoopUndoId)
             {
-                controller_->setParamFromGui (c.paramId, 1.0);
-                controller_->setParamFromGui (c.paramId, 0.0);
+                controller_->sendGuiLoopUndo ();
+            }
+            else if (c.paramId == kLoopClearId)
+            {
+                controller_->sendGuiLoopClear ();
             }
             else if (c.paramId == kLoopStateId)
             {
@@ -1017,17 +1086,22 @@ void GoldenOrchidView::onMouseMove (float /*x*/, float y, bool shiftHeld)
 //------------------------------------------------------------------------
 void GoldenOrchidView::onMouseUp ()
 {
+    bool needRelease = false;
     if (dragIdx_ >= 0)
     {
         dragIdx_ = -1;
-        ReleaseCapture ();
+        needRelease = true;
     }
     if (pressedKey_ >= 0 && controller_)
     {
         controller_->sendGuiNote (pressedKey_, false);
         pressedKey_ = -1;
-        ReleaseCapture ();
+        needRelease = true;
         InvalidateRect (hwnd_, nullptr, FALSE);
+    }
+    if (needRelease && GetCapture () == hwnd_)
+    {
+        ReleaseCapture ();
     }
 }
 
@@ -1119,6 +1193,16 @@ LRESULT GoldenOrchidView::handleMessage (UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_LBUTTONUP:
             onMouseUp ();
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            dragIdx_ = -1;
+            if (pressedKey_ >= 0 && controller_)
+            {
+                controller_->sendGuiNote (pressedKey_, false);
+                pressedKey_ = -1;
+                InvalidateRect (hwnd_, nullptr, FALSE);
+            }
             return 0;
 
         case WM_LBUTTONDBLCLK:

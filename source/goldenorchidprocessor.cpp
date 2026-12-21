@@ -124,6 +124,16 @@ Steinberg::tresult PLUGIN_API Processor::notify (Steinberg::Vst::IMessage* messa
         pendingGuiPanic_.store (true);
         return Steinberg::kResultOk;
     }
+    if (msgId && std::strcmp (msgId, "GuiLoopUndo") == 0)
+    {
+        pendingGuiLoopUndo_.store (true);
+        return Steinberg::kResultOk;
+    }
+    if (msgId && std::strcmp (msgId, "GuiLoopClear") == 0)
+    {
+        pendingGuiLoopClear_.store (true);
+        return Steinberg::kResultOk;
+    }
 
     return AudioEffect::notify (message);
 }
@@ -152,7 +162,22 @@ void Processor::sendTelemetryIfDue () noexcept
 //------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Processor::process (Steinberg::Vst::ProcessData& data)
 {
-    // 1. Apply incoming VST3 parameter automation queues
+    // 1. Read host tempo & transport state BEFORE applying params/MIDI so BPM-synced engines match immediately
+    double hostBpm = lastHostBpm_;
+    bool hostPlaying = false;
+    if (data.processContext != nullptr)
+    {
+        if ((data.processContext->state & Steinberg::Vst::ProcessContext::kTempoValid) != 0 &&
+            data.processContext->tempo >= 40.0 && data.processContext->tempo <= 240.0)
+        {
+            hostBpm = data.processContext->tempo;
+            lastHostBpm_ = hostBpm;
+        }
+        hostPlaying = (data.processContext->state & Steinberg::Vst::ProcessContext::kPlaying) != 0;
+    }
+    engine_.setHostTempoContext (hostBpm);
+
+    // 2. Apply incoming VST3 parameter automation queues
     if (data.inputParameterChanges != nullptr)
     {
         const Steinberg::int32 numParams = data.inputParameterChanges->getParameterCount ();
@@ -163,19 +188,44 @@ Steinberg::tresult PLUGIN_API Processor::process (Steinberg::Vst::ProcessData& d
             const Steinberg::int32 numPoints = queue->getPointCount ();
             if (numPoints <= 0) continue;
 
-            Steinberg::int32 sampleOffset = 0;
-            Steinberg::Vst::ParamValue val = 0.0;
-            if (queue->getPoint (numPoints - 1, sampleOffset, val) == Steinberg::kResultTrue)
+            const auto pid = queue->getParameterId ();
+            if (pid == kLoopUndoId || pid == kLoopClearId || pid == kPanicId)
             {
-                engine_.setParameter (queue->getParameterId (), static_cast<double> (val));
+                // Process every point so momentary automation pulses inside one block are never dropped
+                for (Steinberg::int32 p = 0; p < numPoints; ++p)
+                {
+                    Steinberg::int32 sampleOffset = 0;
+                    Steinberg::Vst::ParamValue val = 0.0;
+                    if (queue->getPoint (p, sampleOffset, val) == Steinberg::kResultTrue)
+                    {
+                        engine_.setParameter (pid, static_cast<double> (val));
+                    }
+                }
+            }
+            else
+            {
+                Steinberg::int32 sampleOffset = 0;
+                Steinberg::Vst::ParamValue val = 0.0;
+                if (queue->getPoint (numPoints - 1, sampleOffset, val) == Steinberg::kResultTrue)
+                {
+                    engine_.setParameter (pid, static_cast<double> (val));
+                }
             }
         }
     }
 
-    // 2. Apply pending interactive GUI mini-keyboard triggers
+    // 3. Apply pending interactive GUI actions (immune to parameter coalescing)
     if (pendingGuiPanic_.exchange (false))
     {
         engine_.panic ();
+    }
+    if (pendingGuiLoopUndo_.exchange (false))
+    {
+        engine_.triggerLoopUndo ();
+    }
+    if (pendingGuiLoopClear_.exchange (false))
+    {
+        engine_.triggerLoopClear ();
     }
     const int32_t guiOn = pendingGuiNoteOn_.exchange (-1);
     if (guiOn >= 0)
@@ -188,7 +238,44 @@ Steinberg::tresult PLUGIN_API Processor::process (Steinberg::Vst::ProcessData& d
         engine_.handleNoteOff (guiOff, 0);
     }
 
-    // 3. Apply incoming host MIDI events
+    const bool hasValidOutput =
+        (data.numSamples > 0 && data.numOutputs > 0 && data.outputs != nullptr &&
+         data.outputs[0].numChannels >= 2 && data.outputs[0].channelBuffers32 != nullptr &&
+         data.outputs[0].channelBuffers32[0] != nullptr && data.outputs[0].channelBuffers32[1] != nullptr);
+
+    if (!hasValidOutput)
+    {
+        // Still dispatch incoming MIDI events when host runs parameter/event-only flush
+        if (data.inputEvents != nullptr)
+        {
+            const Steinberg::int32 eventCount = data.inputEvents->getEventCount ();
+            for (Steinberg::int32 i = 0; i < eventCount; ++i)
+            {
+                Steinberg::Vst::Event event {};
+                if (data.inputEvents->getEvent (i, event) != Steinberg::kResultOk)
+                    continue;
+                if (event.type == Steinberg::Vst::Event::kNoteOnEvent)
+                {
+                    if (event.noteOn.velocity > 0.0f)
+                        engine_.handleNoteOn (event.noteOn.pitch, event.noteOn.velocity, event.sampleOffset);
+                    else
+                        engine_.handleNoteOff (event.noteOn.pitch, event.sampleOffset);
+                }
+                else if (event.type == Steinberg::Vst::Event::kNoteOffEvent)
+                {
+                    engine_.handleNoteOff (event.noteOff.pitch, event.sampleOffset);
+                }
+            }
+        }
+        return Steinberg::kResultOk;
+    }
+
+    auto& outputBus = data.outputs[0];
+    float* outL = outputBus.channelBuffers32[0];
+    float* outR = outputBus.channelBuffers32[1];
+
+    // 4. Render Golden Orchid audio sliced at exact MIDI event sample offsets (sample-accurate NoteOn/NoteOff)
+    Steinberg::int32 rendered = 0;
     if (data.inputEvents != nullptr)
     {
         const Steinberg::int32 eventCount = data.inputEvents->getEventCount ();
@@ -197,6 +284,13 @@ Steinberg::tresult PLUGIN_API Processor::process (Steinberg::Vst::ProcessData& d
             Steinberg::Vst::Event event {};
             if (data.inputEvents->getEvent (i, event) != Steinberg::kResultOk)
                 continue;
+
+            const Steinberg::int32 evOff = std::clamp<Steinberg::int32> (event.sampleOffset, rendered, data.numSamples);
+            if (evOff > rendered)
+            {
+                engine_.processBlock (outL + rendered, outR + rendered, evOff - rendered, hostBpm, hostPlaying);
+                rendered = evOff;
+            }
 
             if (event.type == Steinberg::Vst::Event::kNoteOnEvent)
             {
@@ -212,39 +306,12 @@ Steinberg::tresult PLUGIN_API Processor::process (Steinberg::Vst::ProcessData& d
         }
     }
 
-    // 4. Read host tempo & transport state
-    double hostBpm = lastHostBpm_;
-    bool hostPlaying = false;
-    if (data.processContext != nullptr)
+    if (rendered < data.numSamples)
     {
-        if ((data.processContext->state & Steinberg::Vst::ProcessContext::kTempoValid) != 0 &&
-            data.processContext->tempo >= 40.0 && data.processContext->tempo <= 240.0)
-        {
-            hostBpm = data.processContext->tempo;
-            lastHostBpm_ = hostBpm;
-        }
-        hostPlaying = (data.processContext->state & Steinberg::Vst::ProcessContext::kPlaying) != 0;
+        engine_.processBlock (outL + rendered, outR + rendered, data.numSamples - rendered, hostBpm, hostPlaying);
     }
 
-    if (data.numSamples <= 0 || data.numOutputs <= 0 || data.outputs == nullptr)
-    {
-        return Steinberg::kResultOk;
-    }
-
-    auto& outputBus = data.outputs[0];
-    if (outputBus.numChannels < 2 || outputBus.channelBuffers32 == nullptr ||
-        outputBus.channelBuffers32[0] == nullptr || outputBus.channelBuffers32[1] == nullptr)
-    {
-        return Steinberg::kResultOk;
-    }
-
-    float* outL = outputBus.channelBuffers32[0];
-    float* outR = outputBus.channelBuffers32[1];
-
-    // 5. Render full Golden Orchid audio block
-    engine_.processBlock (outL, outR, data.numSamples, hostBpm, hostPlaying);
-
-    // 6. Accurate silence flags for DAW CPU optimization
+    // 5. Accurate silence flags for DAW CPU optimization
     bool anyNonZero = false;
     for (Steinberg::int32 i = 0; i < data.numSamples; ++i)
     {
@@ -293,10 +360,15 @@ Steinberg::tresult PLUGIN_API Processor::setState (Steinberg::IBStream* state)
             if (!streamer.readInt32 (pidRaw) || !streamer.readDouble (val))
                 return Steinberg::kResultFalse;
             const auto pid = static_cast<Steinberg::uint32> (pidRaw);
-            // Avoid re-triggering preset load overwrite while restoring exact saved state
-            if (pid != kPresetId && pid != kLoopUndoId && pid != kLoopClearId && pid != kPanicId)
+            const double clamped = std::clamp (val, 0.0, 1.0);
+            if (pid == kPresetId)
             {
-                engine_.setParameter (pid, std::clamp (val, 0.0, 1.0));
+                // Preserve displayed preset index without overwriting custom saved parameter tweaks
+                engine_.setPresetIndexSilently (normToStep (clamped, kNumFactoryPresets - 1));
+            }
+            else if (pid != kLoopUndoId && pid != kLoopClearId && pid != kPanicId)
+            {
+                engine_.setParameter (pid, clamped);
             }
         }
 

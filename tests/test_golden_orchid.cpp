@@ -371,6 +371,129 @@ void testAllFactoryPresets ()
     std::printf ("  [OK] All %d Factory Presets verified (audible, finite, bounded)\n", getFactoryPresetCount ());
 }
 
+void testIntegrationRegressions ()
+{
+    // 1. Direct Play Tier tracks multiple held notes accurately & keeps bass alive on upper note release
+    {
+        InstrumentEngine engine;
+        engine.prepare (48000.0, 256);
+        engine.setParameter (kPlayTierId, stepToNorm (3, 3)); // Direct
+        engine.handleNoteOn (60, 0.85f);
+        engine.handleNoteOn (64, 0.85f);
+        engine.handleNoteOn (67, 0.85f);
+        std::vector<float> l (256), r (256);
+        engine.processBlock (l.data (), r.data (), 256, 120.0, false);
+        UiTelemetry t {};
+        engine.copyTelemetry (t);
+        check (t.chordNoteCount == 3, "Direct mode tracks 3 held chord notes");
+        check (t.rootMidi == 60, "Direct mode sets lowest held note as root");
+
+        engine.handleNoteOff (67); // Release top note while 60+64 stay held
+        engine.processBlock (l.data (), r.data (), 256, 120.0, false);
+        engine.copyTelemetry (t);
+        check (t.chordNoteCount == 2 && t.rootMidi == 60, "Direct mode preserves remaining held notes after top release");
+        check (computeRms (l) > 0.005f, "Direct mode remains audible after top release");
+    }
+
+    // 2. Host tempo sync applies to handleNoteOn and telemetry immediately
+    {
+        InstrumentEngine engine;
+        engine.prepare (48000.0, 256);
+        engine.setParameter (kHostSyncId, 1.0);
+        engine.setParameter (kBpmId, (90.0 - 40.0) / 180.0);
+        engine.setHostTempoContext (152.0);
+        engine.handleNoteOn (60, 0.85f);
+        std::vector<float> l (256), r (256);
+        engine.processBlock (l.data (), r.data (), 256, 152.0, true);
+        UiTelemetry t {};
+        engine.copyTelemetry (t);
+        check (std::fabs (t.bpm - 152.0f) < 0.1f, "Host Sync propagates 152 BPM into telemetry");
+    }
+
+    // 3. Large block (>2048 samples) renders completely without recursion peak overwrite
+    {
+        InstrumentEngine engine;
+        engine.prepare (48000.0, 4096);
+        engine.handleNoteOn (60, 0.9f);
+        std::vector<float> l (4096), r (4096);
+        engine.processBlock (l.data (), r.data (), 4096, 120.0, false);
+        const float expectedPeak = std::max (computePeak (l), computePeak (r));
+        UiTelemetry t {};
+        engine.copyTelemetry (t);
+        check (allFinite (l) && allFinite (r), "Large 4096-sample block finite");
+        check (std::fabs (t.peakL - computePeak (l)) < 0.001f, "Large block preserves max L peak across chunks");
+        check (expectedPeak > 0.01f, "Large block produces audible output");
+    }
+
+    // 4. Silent preset restore does not overwrite tweaked parameters
+    {
+        InstrumentEngine engine;
+        engine.prepare (48000.0, 256);
+        engine.setParameter (kSynthCutoffId, 0.12);
+        engine.setPresetIndexSilently (7);
+        check (normToStep (engine.getParameter (kPresetId), 23) == 7, "Silent preset index updated");
+        check (std::fabs (engine.getParameter (kSynthCutoffId) - 0.12) < 1e-6, "Silent preset restore preserves tweaked cutoff");
+    }
+
+    // 5. Momentary Looper Undo / Clear triggers work reliably via direct engine methods
+    {
+        InstrumentEngine engine;
+        engine.prepare (48000.0, 256);
+        engine.setParameter (kLoopLengthId, stepToNorm (0, 3)); // 1 bar
+        engine.setParameter (kLoopStateId, stepToNorm (2, 3)); // Rec
+        engine.handleNoteOn (60, 0.85f);
+        engine.handleNoteOff (60);
+        engine.setParameter (kLoopStateId, stepToNorm (3, 3)); // Overdub
+        engine.handleNoteOn (65, 0.85f);
+        engine.handleNoteOff (65);
+        check (engine.getLoopEventCount () == 2, "Engine looper recorded 2 events before Undo");
+        engine.triggerLoopUndo ();
+        check (engine.getLoopEventCount () == 1, "triggerLoopUndo restored 1 event");
+        engine.triggerLoopClear ();
+        check (engine.getLoopEventCount () == 0, "triggerLoopClear cleared all events");
+    }
+
+    // 6. DrumSequencer A+Fill triggers fill on bar 4 (index 3), not bar 3
+    {
+        DrumSequencer seq;
+        DrumTrigger trigs[16];
+        const double sr = 48000.0;
+        const int block = 256;
+        // At 120 BPM, 1 bar (4 beats) = 96000 samples (375 blocks)
+        int snareBar3 = 0, snareBar4 = 0;
+        for (int b = 0; b < 1500; ++b)
+        {
+            const int barIdx = (b * block) / 96000;
+            const int c = seq.process (sr, block, true, 13 /*Ambient Pulse, zero base snares*/, 2 /*A+Fill*/, 0.0f, 120.0, trigs, 16);
+            for (int i = 0; i < c; ++i)
+            {
+                if (trigs[i].voice == kDrumSnare)
+                {
+                    if (barIdx == 2) ++snareBar3;
+                    if (barIdx == 3) ++snareBar4;
+                }
+            }
+        }
+        check (snareBar3 == 0 && snareBar4 >= 3, "DrumSequencer A+Fill triggers snare fill on bar 4 (not bar 3)");
+    }
+
+    // 7. Reed Piano stays bounded & audible across 44.1 / 48 / 96 kHz
+    {
+        for (double sr : {44100.0, 48000.0, 96000.0})
+        {
+            InstrumentEngine engine;
+            engine.prepare (sr, 256);
+            engine.setParameter (kSynthEngineId, stepToNorm (2, 3)); // Reed Piano
+            engine.handleNoteOn (60, 0.9f);
+            std::vector<float> l (2048), r (2048);
+            engine.processBlock (l.data (), r.data (), 2048, 120.0, false);
+            check (allFinite (l) && computeRms (l) > 0.01f, "Reed Piano audible and finite across sample rates");
+        }
+    }
+
+    std::printf ("  [OK] Integration & Cubase regression tests verified\n");
+}
+
 } // namespace
 
 int main ()
@@ -384,6 +507,7 @@ int main ()
     testTapeEchoStability ();
     testChordLooper ();
     testAllFactoryPresets ();
+    testIntegrationRegressions ();
     std::printf ("=== Result: %d passed, %d failed ===\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
 }

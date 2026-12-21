@@ -49,10 +49,35 @@ void InstrumentEngine::reset () noexcept
     heldRoot_ = -1;
     heldNoteCount_ = 0;
     directHeld_.fill (0);
+    lastDirectBassPitch_ = -1;
     activeChord_ = ChordSnapshot {};
     telemetry_.peakL = 0.0f;
     telemetry_.peakR = 0.0f;
     telemetry_.echoActivity = 0.0f;
+}
+
+//------------------------------------------------------------------------
+void InstrumentEngine::setHostTempoContext (double hostBpm) noexcept
+{
+    if (hostBpm >= 40.0 && hostBpm <= 240.0)
+    {
+        hostBpm_ = hostBpm;
+    }
+}
+
+//------------------------------------------------------------------------
+double InstrumentEngine::effectiveBpm () const noexcept
+{
+    const bool useHostSync = params_[kHostSyncId] >= 0.5;
+    const double internalBpm = 40.0 + params_[kBpmId] * 180.0;
+    return (useHostSync && hostBpm_ >= 40.0 && hostBpm_ <= 240.0) ? hostBpm_ : internalBpm;
+}
+
+//------------------------------------------------------------------------
+void InstrumentEngine::setPresetIndexSilently (int index) noexcept
+{
+    const int clamped = std::clamp (index, 0, kNumFactoryPresets - 1);
+    params_[kPresetId] = stepToNorm (clamped, kNumFactoryPresets - 1);
 }
 
 //------------------------------------------------------------------------
@@ -91,8 +116,7 @@ void InstrumentEngine::setParameter (uint32_t paramId, double normValue) noexcep
     else if (paramId == kLoopStateId)
     {
         const int st = normToStep (clamped, 3);
-        const double bpm = 40.0 + params_[kBpmId] * 180.0;
-        looper_.setMode (static_cast<LooperMode> (st), readLooperParams (bpm));
+        looper_.setMode (static_cast<LooperMode> (st), readLooperParams (effectiveBpm ()));
     }
     else if (paramId == kLatchId)
     {
@@ -110,7 +134,8 @@ void InstrumentEngine::setParameter (uint32_t paramId, double normValue) noexcep
     else if (paramId == kVoicingDialId || paramId == kVoiceSpreadId ||
              paramId == kChordQualityId || paramId == kExt6Id ||
              paramId == kExt7Id || paramId == kExtMaj7Id || paramId == kExt9Id ||
-             paramId == kKeyModeId || paramId == kKeyRootId || paramId == kScaleId)
+             paramId == kKeyModeId || paramId == kKeyRootId || paramId == kScaleId ||
+             paramId == kOctaveShiftId)
     {
         // Live re-voicing when a chord is held or latched!
         if (heldRoot_ >= 0 && (heldNoteCount_ > 0 || params_[kLatchId] >= 0.5))
@@ -126,13 +151,14 @@ void InstrumentEngine::setParameter (uint32_t paramId, double normValue) noexcep
                     const auto nextChord = harmony_.buildChord (heldRoot_, hp);
                     if (nextChord.valid)
                     {
+                        const double bpm = effectiveBpm ();
                         activeChord_ = nextChord;
                         MusicNoteEvent rel[32];
                         int relCount = 0;
                         perf_.forceReleaseAll (rel, relCount, 32);
                         applyNoteEvents (rel, relCount, readSynthParams (), readBassSynthParams ());
-                        perf_.triggerChord (activeChord_, 0.82f, readPerfParams (40.0 + params_[kBpmId] * 180.0), sampleRate_);
-                        bassEngine_.setChord (activeChord_, 0.82f, true, readBassParams (40.0 + params_[kBpmId] * 180.0));
+                        perf_.triggerChord (activeChord_, 0.82f, readPerfParams (bpm), sampleRate_);
+                        bassEngine_.setChord (activeChord_, 0.82f, true, readBassParams (bpm));
                     }
                 }
             }
@@ -367,31 +393,63 @@ void InstrumentEngine::applyNoteEvents (const MusicNoteEvent* events, int count,
 }
 
 //------------------------------------------------------------------------
+void InstrumentEngine::updateDirectChordSnapshot (int lastPitch) noexcept
+{
+    int count = 0;
+    int lowest = -1;
+    for (int p = 0; p < 128; ++p)
+    {
+        if (directHeld_[p])
+        {
+            if (lowest < 0) lowest = p;
+            if (count < kMaxChordNotes)
+            {
+                activeChord_.notes[count] = static_cast<int8_t> (p);
+                activeChord_.isExtension[count] = 0;
+                ++count;
+            }
+        }
+    }
+    if (count > 0)
+    {
+        activeChord_.rootMidi = static_cast<int8_t> (lowest);
+        activeChord_.bassMidi = static_cast<int8_t> (std::clamp (lowest - 12, 24, 60));
+        activeChord_.noteCount = static_cast<uint8_t> (count);
+        if (count == 1)
+            std::snprintf (activeChord_.name, sizeof (activeChord_.name), "Direct %s", noteName (lastPitch));
+        else
+            std::snprintf (activeChord_.name, sizeof (activeChord_.name), "Direct (%d)", count);
+        activeChord_.valid = true;
+    }
+}
+
+//------------------------------------------------------------------------
 void InstrumentEngine::handleNoteOn (int pitch, float velocity, int32_t /*sampleOffset*/) noexcept
 {
     if (pitch < 0 || pitch > 127) return;
     const float vel = applyVelocityCurve (velocity);
     const auto hp = readHarmonyParams ();
-    const double bpm = 40.0 + params_[kBpmId] * 180.0;
+    const double bpm = effectiveBpm ();
 
     // Direct mode bypasses chord engine so players can play raw custom polyphonic chords!
     if (hp.tier == PlayTier::Direct)
     {
+        const bool wasHeld = (directHeld_[pitch] != 0);
         directHeld_[pitch] = 1;
         synth_.noteOn (static_cast<int8_t> (pitch), vel, readSynthParams ());
+        if (!wasHeld) ++heldNoteCount_;
+        updateDirectChordSnapshot (pitch);
+
         if (params_[kBassModeId] >= 0.125)
         {
-            bassSynth_.noteOn (static_cast<int8_t> (std::clamp (pitch - 12, 24, 60)),
-                               vel * 0.85f, readBassSynthParams ());
+            const int targetBass = std::clamp (activeChord_.rootMidi - 12, 24, 60);
+            if (targetBass != lastDirectBassPitch_)
+            {
+                bassSynth_.noteOn (static_cast<int8_t> (targetBass), vel * 0.85f, readBassSynthParams ());
+                lastDirectBassPitch_ = targetBass;
+            }
         }
-        activeChord_.rootMidi = static_cast<int8_t> (pitch);
-        activeChord_.bassMidi = static_cast<int8_t> (std::clamp (pitch - 12, 24, 60));
-        activeChord_.noteCount = 1;
-        activeChord_.notes[0] = static_cast<int8_t> (pitch);
-        std::snprintf (activeChord_.name, sizeof (activeChord_.name), "Direct %s", noteName (pitch));
-        activeChord_.valid = true;
-        heldRoot_ = pitch;
-        ++heldNoteCount_;
+        heldRoot_ = activeChord_.rootMidi;
         return;
     }
 
@@ -430,14 +488,41 @@ void InstrumentEngine::handleNoteOff (int pitch, int32_t /*sampleOffset*/) noexc
 {
     if (pitch < 0 || pitch > 127) return;
     const auto hp = readHarmonyParams ();
-    const double bpm = 40.0 + params_[kBpmId] * 180.0;
+    const double bpm = effectiveBpm ();
 
     if (hp.tier == PlayTier::Direct)
     {
+        const bool wasHeld = (directHeld_[pitch] != 0);
         directHeld_[pitch] = 0;
         synth_.noteOff (static_cast<int8_t> (pitch));
-        if (pitch == heldRoot_) bassSynth_.noteOff (static_cast<int8_t> (std::clamp (pitch - 12, 24, 60)));
-        heldNoteCount_ = std::max (0, heldNoteCount_ - 1);
+        if (wasHeld && heldNoteCount_ > 0) --heldNoteCount_;
+
+        int lowest = -1;
+        for (int p = 0; p < 128; ++p)
+        {
+            if (directHeld_[p]) { lowest = p; break; }
+        }
+        if (lowest < 0)
+        {
+            if (lastDirectBassPitch_ >= 0)
+            {
+                bassSynth_.noteOff (static_cast<int8_t> (lastDirectBassPitch_));
+                lastDirectBassPitch_ = -1;
+            }
+            heldRoot_ = -1;
+            heldNoteCount_ = 0;
+        }
+        else
+        {
+            updateDirectChordSnapshot (lowest);
+            heldRoot_ = lowest;
+            const int targetBass = std::clamp (lowest - 12, 24, 60);
+            if (params_[kBassModeId] >= 0.125 && targetBass != lastDirectBassPitch_)
+            {
+                bassSynth_.noteOn (static_cast<int8_t> (targetBass), 0.78f, readBassSynthParams ());
+                lastDirectBassPitch_ = targetBass;
+            }
+        }
         return;
     }
 
@@ -467,31 +552,26 @@ void InstrumentEngine::panic () noexcept
     heldNoteCount_ = 0;
     heldRoot_ = -1;
     directHeld_.fill (0);
+    lastDirectBassPitch_ = -1;
     lastLoopTriggerRoot_ = -1;
 }
 
 //------------------------------------------------------------------------
-void InstrumentEngine::processBlock (float* outL, float* outR, int numSamples,
-                                     double hostBpm, bool hostPlaying) noexcept
+void InstrumentEngine::renderSubBlock (float* outL, float* outR, int n,
+                                       double effBpm, bool hostPlaying,
+                                       float& blockPeakL, float& blockPeakR) noexcept
 {
-    if (!outL || !outR || numSamples <= 0) return;
-
-    const int n = std::min (numSamples, kScratchSize);
     std::memset (outL, 0, static_cast<size_t> (n) * sizeof (float));
     std::memset (outR, 0, static_cast<size_t> (n) * sizeof (float));
     std::memset (drumSendL_.data (), 0, static_cast<size_t> (n) * sizeof (float));
     std::memset (drumSendR_.data (), 0, static_cast<size_t> (n) * sizeof (float));
 
-    const bool useHostSync = params_[kHostSyncId] >= 0.5;
-    const double internalBpm = 40.0 + params_[kBpmId] * 180.0;
-    const double effectiveBpm = (useHostSync && hostBpm >= 40.0 && hostBpm <= 240.0) ? hostBpm : internalBpm;
-
     const auto sp = readSynthParams ();
     const auto bp = readBassSynthParams ();
     const auto hp = readHarmonyParams ();
-    const auto perfP = readPerfParams (effectiveBpm);
-    const auto bassP = readBassParams (effectiveBpm);
-    const auto loopP = readLooperParams (effectiveBpm);
+    const auto perfP = readPerfParams (effBpm);
+    const auto bassP = readBassParams (effBpm);
+    const auto loopP = readLooperParams (effBpm);
 
     // 1. Advance MIDI Chord Looper (drives Harmony -> Performance -> Bass live!)
     ChordLooper::PlaybackEvent loopEvs[16];
@@ -558,7 +638,7 @@ void InstrumentEngine::processBlock (float* outL, float* outR, int numSamples,
         normToStep (params_[kDrumPatternId], kNumDrumPatterns - 1),
         normToStep (params_[kDrumVariationId], 2),
         static_cast<float> (params_[kDrumSwingId]),
-        effectiveBpm, drumTrigs, 16);
+        effBpm, drumTrigs, 16);
     for (int i = 0; i < drumCount; ++i)
     {
         drumSynth_.trigger (drumTrigs[i].voice, drumTrigs[i].velocity);
@@ -568,13 +648,12 @@ void InstrumentEngine::processBlock (float* outL, float* outR, int numSamples,
 
     // 6. Signature Golden Tape Echo (inserts on harmonic bus + receives drum echo send!)
     tapeEcho_.processBlock (outL, outR, drumSendL_.data (), drumSendR_.data (),
-                            n, readTapeEchoParams (effectiveBpm));
+                            n, readTapeEchoParams (effBpm));
 
     // 7. Stereo Plate/Spring Reverb
     reverb_.processBlock (outL, outR, n, readReverbParams ());
 
     // 8. Master Gain + Safety Soft Limiter + Peak Metering
-    float pL = 0.0f, pR = 0.0f;
     const float targetGain = static_cast<float> (params_[kGainId]) * 1.15f;
     for (int i = 0; i < n; ++i)
     {
@@ -585,22 +664,37 @@ void InstrumentEngine::processBlock (float* outL, float* outR, int numSamples,
         outR[i] = r;
         const float al = std::fabs (l);
         const float ar = std::fabs (r);
-        if (al > pL) pL = al;
-        if (ar > pR) pR = ar;
+        if (al > blockPeakL) blockPeakL = al;
+        if (ar > blockPeakR) blockPeakR = ar;
     }
+}
 
-    // Handle blocks larger than scratch buffer gracefully by recursing
-    if (numSamples > kScratchSize)
+//------------------------------------------------------------------------
+void InstrumentEngine::processBlock (float* outL, float* outR, int numSamples,
+                                     double hostBpm, bool hostPlaying) noexcept
+{
+    if (!outL || !outR || numSamples <= 0) return;
+
+    setHostTempoContext (hostBpm);
+    const double effBpm = effectiveBpm ();
+
+    float pL = 0.0f;
+    float pR = 0.0f;
+    int offset = 0;
+    while (offset < numSamples)
     {
-        processBlock (outL + kScratchSize, outR + kScratchSize, numSamples - kScratchSize,
-                      hostBpm, hostPlaying);
+        const int chunk = std::min (std::min (numSamples - offset, kSubBlockSize), kScratchSize);
+        renderSubBlock (outL + offset, outR + offset, chunk, effBpm, hostPlaying, pL, pR);
+        offset += chunk;
     }
 
     // Update UI telemetry
+    const bool drumOn = params_[kDrumEnableId] >= 0.5;
+    const auto loopP = readLooperParams (effBpm);
     telemetry_.peakL = std::max (pL, telemetry_.peakL * 0.85f);
     telemetry_.peakR = std::max (pR, telemetry_.peakR * 0.85f);
     telemetry_.echoActivity = tapeEcho_.activityLevel ();
-    telemetry_.bpm = static_cast<float> (effectiveBpm);
+    telemetry_.bpm = static_cast<float> (effBpm);
     telemetry_.rootMidi = activeChord_.rootMidi;
     telemetry_.bassMidi = bassEngine_.currentBassNote () >= 0 ? bassEngine_.currentBassNote () : activeChord_.bassMidi;
     telemetry_.chordNoteCount = activeChord_.noteCount;

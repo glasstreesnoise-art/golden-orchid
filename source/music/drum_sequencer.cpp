@@ -93,7 +93,7 @@ int DrumSequencer::process (double sampleRate, int numSamples, bool enabled, int
     {
         stepPhase_ = 1.0; // Fire step 0 immediately on start
         step_ = 15;
-        barCount_ = 0;
+        barCount_ = -1;
         started_ = true;
     }
 

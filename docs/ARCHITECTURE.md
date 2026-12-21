@@ -104,6 +104,7 @@ Se actualizará conforme cada módulo quede implementado y verificado:
 | Drum Sequencer + Synth (6 voces, 20 patrones) | IMPLEMENTADO | Variaciones A/B/Fill, swing, sat, room, send a Tape Echo (probado) |
 | Golden Tape Echo + Plate Reverb | IMPLEMENTADO | 3 cabezales, 11 combos, sat, wear, wow/flutter, 4 modos, limitador seguro (probado) |
 | Presets y persistencia estado v2 | IMPLEMENTADO | 24 presets de fábrica + estado v2 compatible hacia atrás con v1 |
-| GUI nativa Direct2D/DirectWrite | IMPLEMENTADO | Pendiente verificación de compilación MSVC y prueba visual en Windows/Cubase |
-| Suite de pruebas unitarias DSP/Harmony | IMPLEMENTADO | 4.329 aserciones aprobadas en Linux (`-Wall -Wextra -Wpedantic`) |
-| Validación CI GitHub Actions (MSVC + validator) | PENDIENTE | Ejecutándose tras push a `main` |
+| GUI nativa Direct2D/DirectWrite | IMPLEMENTADO | Compilación MSVC verificada en `cdd2216`; corregidos DPI 96 fijo, overlaps, `WM_CAPTURECHANGED`, LEDs de looper y readouts musicales (pendiente prueba visual en Cubase) |
+| Suite de pruebas unitarias DSP/Harmony | IMPLEMENTADO | 4.346 aserciones aprobadas en Linux (`-Wall -Wextra -Wpedantic -Werror`) |
+| Integración VST3 (MIDI, Tempo, Looper, Estado) | IMPLEMENTADO | MIDI sample-accurate, `Host Sync` antes de `NoteOn`, mensajes atómicos `GuiLoopUndo`/`GuiLoopClear`, `Direct` multi-nota, `kPresetId` silencioso en `setState`. Nota: `kChordPresetId` (ID 41) permanece reservado sin conectar aún al motor/GUI |
+| Validación CI GitHub Actions (MSVC + validator) | IMPLEMENTADO | `cdd2216` verde (run `50921784464`, 537/537 validator `-e`); re-verificando tras correcciones de auditoría |
