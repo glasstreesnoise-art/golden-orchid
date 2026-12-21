@@ -1,6 +1,9 @@
 #pragma once
 
+#include "dsp/instrument_engine.h"
 #include "public.sdk/source/vst/vstaudioeffect.h"
+
+#include <atomic>
 
 namespace GoldenOrchid {
 
@@ -28,29 +31,20 @@ public:
     Steinberg::tresult PLUGIN_API process (Steinberg::Vst::ProcessData& data) override;
     Steinberg::tresult PLUGIN_API setState (Steinberg::IBStream* state) override;
     Steinberg::tresult PLUGIN_API getState (Steinberg::IBStream* state) override;
+    Steinberg::tresult PLUGIN_API notify (Steinberg::Vst::IMessage* message) override;
 
 private:
-    void resetVoice ();
-    void updateEnvelopeIncrements ();
-    void handleNoteOn (Steinberg::int16 pitch, Steinberg::int32 noteId, float velocity);
-    void handleNoteOff (Steinberg::int16 pitch, Steinberg::int32 noteId);
-    void renderFrames (float* outL, float* outR, Steinberg::int32 startFrame, Steinberg::int32 endFrame,
-                       bool& anyNonZero);
+    void sendTelemetryIfDue () noexcept;
 
+    InstrumentEngine engine_ {};
     double sampleRate_ {44100.0};
-    double gain_ {0.7};
+    double lastHostBpm_ {110.0};
+    int32_t samplesSinceTelemetry_ {0};
 
-    // Minimal single-voice state for verifying MIDI-to-audio instrument behavior.
-    bool noteHeld_ {false};
-    bool voiceActive_ {false};
-    Steinberg::int16 activePitch_ {-1};
-    Steinberg::int32 activeNoteId_ {-1};
-    double phase_ {0.0};
-    double phaseIncrement_ {0.0};
-    double velocity_ {0.0};
-    double envelope_ {0.0};
-    double attackIncrement_ {0.0};
-    double releaseIncrement_ {0.0};
+    // Pending single note triggers from GUI mini-keyboard (atomic, real-time safe)
+    std::atomic<int32_t> pendingGuiNoteOn_ {-1};
+    std::atomic<int32_t> pendingGuiNoteOff_ {-1};
+    std::atomic<bool> pendingGuiPanic_ {false};
 };
 
 } // namespace GoldenOrchid

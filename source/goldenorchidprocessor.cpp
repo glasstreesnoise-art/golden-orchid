@@ -6,33 +6,23 @@
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace GoldenOrchid {
 
 namespace {
-
-constexpr Steinberg::int32 kStateVersion = 1;
-constexpr double kTwoPi = 6.28318530717958647692;
-constexpr double kAttackSeconds = 0.005;
-constexpr double kReleaseSeconds = 0.015;
-constexpr double kTailMarginSeconds = 0.020;
-
-double midiNoteToFrequency (Steinberg::int16 pitch)
-{
-    return 440.0 * std::pow (2.0, (static_cast<double> (pitch) - 69.0) / 12.0);
-}
-
+constexpr Steinberg::int32 kStateVersion = 2;
+constexpr double kTailMarginSeconds = 3.5; // Generous tail for Golden Tape Echo & Reverb
 } // namespace
 
 //------------------------------------------------------------------------
 Processor::Processor ()
 {
     setControllerClass (kControllerUID);
-    gain_ = kDefaultGain;
-    updateEnvelopeIncrements ();
 }
 
 //------------------------------------------------------------------------
@@ -62,7 +52,7 @@ Steinberg::tresult PLUGIN_API Processor::setActive (Steinberg::TBool state)
 {
     if (!state)
     {
-        resetVoice ();
+        engine_.reset ();
     }
     return AudioEffect::setActive (state);
 }
@@ -70,22 +60,18 @@ Steinberg::tresult PLUGIN_API Processor::setActive (Steinberg::TBool state)
 //------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Processor::canProcessSampleSize (Steinberg::int32 symbolicSampleSize)
 {
-    if (symbolicSampleSize == Steinberg::Vst::kSample32)
-    {
-        return Steinberg::kResultTrue;
-    }
-    return Steinberg::kResultFalse;
+    return (symbolicSampleSize == Steinberg::Vst::kSample32)
+               ? Steinberg::kResultTrue
+               : Steinberg::kResultFalse;
 }
 
 //------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Processor::setupProcessing (Steinberg::Vst::ProcessSetup& newSetup)
 {
     sampleRate_ = (newSetup.sampleRate > 0.0) ? newSetup.sampleRate : 44100.0;
-    updateEnvelopeIncrements ();
-    if (activePitch_ >= 0)
-    {
-        phaseIncrement_ = (kTwoPi * midiNoteToFrequency (activePitch_)) / sampleRate_;
-    }
+    const int maxBlock = (newSetup.maxSamplesPerBlock > 0) ? newSetup.maxSamplesPerBlock : 1024;
+    engine_.prepare (sampleRate_, maxBlock);
+    samplesSinceTelemetry_ = 0;
     return AudioEffect::setupProcessing (newSetup);
 }
 
@@ -109,131 +95,135 @@ Steinberg::uint32 PLUGIN_API Processor::getTailSamples ()
 }
 
 //------------------------------------------------------------------------
-void Processor::resetVoice ()
+Steinberg::tresult PLUGIN_API Processor::notify (Steinberg::Vst::IMessage* message)
 {
-    noteHeld_ = false;
-    voiceActive_ = false;
-    activePitch_ = -1;
-    activeNoteId_ = -1;
-    phase_ = 0.0;
-    phaseIncrement_ = 0.0;
-    velocity_ = 0.0;
-    envelope_ = 0.0;
-}
+    if (!message) return AudioEffect::notify (message);
 
-//------------------------------------------------------------------------
-void Processor::updateEnvelopeIncrements ()
-{
-    attackIncrement_ = 1.0 / std::max (1.0, sampleRate_ * kAttackSeconds);
-    releaseIncrement_ = 1.0 / std::max (1.0, sampleRate_ * kReleaseSeconds);
-}
-
-//------------------------------------------------------------------------
-void Processor::handleNoteOn (Steinberg::int16 pitch, Steinberg::int32 noteId, float velocity)
-{
-    if (velocity <= 0.0f)
+    const char* msgId = message->getMessageID ();
+    if (msgId && std::strcmp (msgId, "GuiNote") == 0)
     {
-        handleNoteOff (pitch, noteId);
-        return;
-    }
-
-    activePitch_ = pitch;
-    activeNoteId_ = noteId;
-    velocity_ = std::clamp (static_cast<double> (velocity), 0.0, 1.0);
-    phaseIncrement_ = (kTwoPi * midiNoteToFrequency (pitch)) / sampleRate_;
-    noteHeld_ = true;
-    voiceActive_ = true;
-}
-
-//------------------------------------------------------------------------
-void Processor::handleNoteOff (Steinberg::int16 pitch, Steinberg::int32 noteId)
-{
-    if (!noteHeld_)
-    {
-        return;
-    }
-
-    const bool matchesNoteId = (noteId >= 0 && activeNoteId_ >= 0 && noteId == activeNoteId_);
-    const bool matchesPitch = (pitch == activePitch_);
-    if (matchesNoteId || matchesPitch)
-    {
-        noteHeld_ = false;
-    }
-}
-
-//------------------------------------------------------------------------
-void Processor::renderFrames (float* outL, float* outR, Steinberg::int32 startFrame,
-                              Steinberg::int32 endFrame, bool& anyNonZero)
-{
-    for (Steinberg::int32 i = startFrame; i < endFrame; ++i)
-    {
-        float sample = 0.0f;
-        if (voiceActive_)
+        auto* attrs = message->getAttributes ();
+        if (attrs)
         {
-            if (noteHeld_)
+            Steinberg::int64 pitch = -1;
+            Steinberg::int64 isOn = 0;
+            if (attrs->getInt ("pitch", pitch) == Steinberg::kResultOk &&
+                attrs->getInt ("isOn", isOn) == Steinberg::kResultOk)
             {
-                envelope_ = std::min (1.0, envelope_ + attackIncrement_);
-            }
-            else
-            {
-                envelope_ -= releaseIncrement_;
-                if (envelope_ <= 1e-6)
+                if (pitch >= 0 && pitch <= 127)
                 {
-                    envelope_ = 0.0;
-                    voiceActive_ = false;
-                    activePitch_ = -1;
-                    activeNoteId_ = -1;
-                    phase_ = 0.0;
-                }
-            }
-
-            if (voiceActive_)
-            {
-                // Scale slightly below full scale to keep headroom comfortable when testing in a DAW.
-                const double s = std::sin (phase_) * velocity_ * envelope_ * gain_ * 0.5;
-                sample = static_cast<float> (s);
-                phase_ += phaseIncrement_;
-                if (phase_ >= kTwoPi)
-                {
-                    phase_ -= kTwoPi;
-                }
-                if (sample != 0.0f)
-                {
-                    anyNonZero = true;
+                    if (isOn) pendingGuiNoteOn_.store (static_cast<int32_t> (pitch));
+                    else      pendingGuiNoteOff_.store (static_cast<int32_t> (pitch));
                 }
             }
         }
+        return Steinberg::kResultOk;
+    }
+    if (msgId && std::strcmp (msgId, "GuiPanic") == 0)
+    {
+        pendingGuiPanic_.store (true);
+        return Steinberg::kResultOk;
+    }
 
-        outL[i] = sample;
-        outR[i] = sample;
+    return AudioEffect::notify (message);
+}
+
+//------------------------------------------------------------------------
+void Processor::sendTelemetryIfDue () noexcept
+{
+    const int32_t interval = static_cast<int32_t> (sampleRate_ / 30.0); // ~30 Hz
+    if (samplesSinceTelemetry_ < interval) return;
+    samplesSinceTelemetry_ = 0;
+
+    if (auto* msg = allocateMessage ())
+    {
+        msg->setMessageID ("Telemetry");
+        if (auto* attrs = msg->getAttributes ())
+        {
+            UiTelemetry t {};
+            engine_.copyTelemetry (t);
+            attrs->setBinary ("data", &t, sizeof (UiTelemetry));
+            sendMessage (msg);
+        }
+        msg->release ();
     }
 }
 
 //------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Processor::process (Steinberg::Vst::ProcessData& data)
 {
-    // Read parameter automation changes (also handles flush-only calls where numSamples == 0).
+    // 1. Apply incoming VST3 parameter automation queues
     if (data.inputParameterChanges != nullptr)
     {
-        const Steinberg::int32 numParamsChanged = data.inputParameterChanges->getParameterCount ();
-        for (Steinberg::int32 i = 0; i < numParamsChanged; ++i)
+        const Steinberg::int32 numParams = data.inputParameterChanges->getParameterCount ();
+        for (Steinberg::int32 i = 0; i < numParams; ++i)
         {
-            auto* paramQueue = data.inputParameterChanges->getParameterData (i);
-            if (paramQueue != nullptr && paramQueue->getParameterId () == kGainId)
+            auto* queue = data.inputParameterChanges->getParameterData (i);
+            if (!queue) continue;
+            const Steinberg::int32 numPoints = queue->getPointCount ();
+            if (numPoints <= 0) continue;
+
+            Steinberg::int32 sampleOffset = 0;
+            Steinberg::Vst::ParamValue val = 0.0;
+            if (queue->getPoint (numPoints - 1, sampleOffset, val) == Steinberg::kResultTrue)
             {
-                const Steinberg::int32 numPoints = paramQueue->getPointCount ();
-                if (numPoints > 0)
-                {
-                    Steinberg::int32 sampleOffset = 0;
-                    Steinberg::Vst::ParamValue value = gain_;
-                    if (paramQueue->getPoint (numPoints - 1, sampleOffset, value) ==
-                        Steinberg::kResultTrue)
-                    {
-                        gain_ = std::clamp (static_cast<double> (value), 0.0, 1.0);
-                    }
-                }
+                engine_.setParameter (queue->getParameterId (), static_cast<double> (val));
             }
         }
+    }
+
+    // 2. Apply pending interactive GUI mini-keyboard triggers
+    if (pendingGuiPanic_.exchange (false))
+    {
+        engine_.panic ();
+    }
+    const int32_t guiOn = pendingGuiNoteOn_.exchange (-1);
+    if (guiOn >= 0)
+    {
+        engine_.handleNoteOn (guiOn, 0.85f, 0);
+    }
+    const int32_t guiOff = pendingGuiNoteOff_.exchange (-1);
+    if (guiOff >= 0)
+    {
+        engine_.handleNoteOff (guiOff, 0);
+    }
+
+    // 3. Apply incoming host MIDI events
+    if (data.inputEvents != nullptr)
+    {
+        const Steinberg::int32 eventCount = data.inputEvents->getEventCount ();
+        for (Steinberg::int32 i = 0; i < eventCount; ++i)
+        {
+            Steinberg::Vst::Event event {};
+            if (data.inputEvents->getEvent (i, event) != Steinberg::kResultOk)
+                continue;
+
+            if (event.type == Steinberg::Vst::Event::kNoteOnEvent)
+            {
+                if (event.noteOn.velocity > 0.0f)
+                    engine_.handleNoteOn (event.noteOn.pitch, event.noteOn.velocity, event.sampleOffset);
+                else
+                    engine_.handleNoteOff (event.noteOn.pitch, event.sampleOffset);
+            }
+            else if (event.type == Steinberg::Vst::Event::kNoteOffEvent)
+            {
+                engine_.handleNoteOff (event.noteOff.pitch, event.sampleOffset);
+            }
+        }
+    }
+
+    // 4. Read host tempo & transport state
+    double hostBpm = lastHostBpm_;
+    bool hostPlaying = false;
+    if (data.processContext != nullptr)
+    {
+        if ((data.processContext->state & Steinberg::Vst::ProcessContext::kTempoValid) != 0 &&
+            data.processContext->tempo >= 40.0 && data.processContext->tempo <= 240.0)
+        {
+            hostBpm = data.processContext->tempo;
+            lastHostBpm_ = hostBpm;
+        }
+        hostPlaying = (data.processContext->state & Steinberg::Vst::ProcessContext::kPlaying) != 0;
     }
 
     if (data.numSamples <= 0 || data.numOutputs <= 0 || data.outputs == nullptr)
@@ -250,71 +240,87 @@ Steinberg::tresult PLUGIN_API Processor::process (Steinberg::Vst::ProcessData& d
 
     float* outL = outputBus.channelBuffers32[0];
     float* outR = outputBus.channelBuffers32[1];
+
+    // 5. Render full Golden Orchid audio block
+    engine_.processBlock (outL, outR, data.numSamples, hostBpm, hostPlaying);
+
+    // 6. Accurate silence flags for DAW CPU optimization
     bool anyNonZero = false;
-    Steinberg::int32 currentFrame = 0;
-
-    if (data.inputEvents != nullptr)
+    for (Steinberg::int32 i = 0; i < data.numSamples; ++i)
     {
-        const Steinberg::int32 eventCount = data.inputEvents->getEventCount ();
-        for (Steinberg::int32 i = 0; i < eventCount; ++i)
+        if (std::fabs (outL[i]) > 1.0e-7f || std::fabs (outR[i]) > 1.0e-7f)
         {
-            Steinberg::Vst::Event event {};
-            if (data.inputEvents->getEvent (i, event) != Steinberg::kResultOk)
-            {
-                continue;
-            }
-
-            const Steinberg::int32 eventFrame =
-                std::clamp (event.sampleOffset, currentFrame, data.numSamples);
-            if (eventFrame > currentFrame)
-            {
-                renderFrames (outL, outR, currentFrame, eventFrame, anyNonZero);
-                currentFrame = eventFrame;
-            }
-
-            if (event.type == Steinberg::Vst::Event::kNoteOnEvent)
-            {
-                handleNoteOn (event.noteOn.pitch, event.noteOn.noteId, event.noteOn.velocity);
-            }
-            else if (event.type == Steinberg::Vst::Event::kNoteOffEvent)
-            {
-                handleNoteOff (event.noteOff.pitch, event.noteOff.noteId);
-            }
+            anyNonZero = true;
+            break;
         }
     }
-
-    if (currentFrame < data.numSamples)
-    {
-        renderFrames (outL, outR, currentFrame, data.numSamples, anyNonZero);
-    }
-
     outputBus.silenceFlags = anyNonZero ? 0ULL : 0x3ULL;
+
+    samplesSinceTelemetry_ += data.numSamples;
+    sendTelemetryIfDue ();
+
     return Steinberg::kResultOk;
 }
 
 //------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Processor::setState (Steinberg::IBStream* state)
 {
-    if (state == nullptr)
-    {
-        return Steinberg::kResultFalse;
-    }
+    if (state == nullptr) return Steinberg::kResultFalse;
 
     Steinberg::IBStreamer streamer (state, kLittleEndian);
     Steinberg::int32 version = 0;
-    if (!streamer.readInt32 (version))
+    if (!streamer.readInt32 (version)) return Steinberg::kResultFalse;
+
+    if (version == 1)
     {
-        return Steinberg::kResultFalse;
+        // Milestone 1 backwards compatibility
+        double savedGain = kDefaultGain;
+        if (!streamer.readDouble (savedGain)) return Steinberg::kResultFalse;
+        engine_.setParameter (kGainId, std::clamp (savedGain, 0.0, 1.0));
+        return Steinberg::kResultOk;
     }
 
-    if (version >= 1)
+    if (version >= 2)
     {
-        double savedGain = kDefaultGain;
-        if (!streamer.readDouble (savedGain))
+        Steinberg::int32 paramCount = 0;
+        if (!streamer.readInt32 (paramCount)) return Steinberg::kResultFalse;
+        paramCount = std::clamp (paramCount, 0, 256);
+
+        for (Steinberg::int32 i = 0; i < paramCount; ++i)
         {
-            return Steinberg::kResultFalse;
+            Steinberg::int32 pidRaw = 0;
+            double val = 0.0;
+            if (!streamer.readInt32 (pidRaw) || !streamer.readDouble (val))
+                return Steinberg::kResultFalse;
+            const auto pid = static_cast<Steinberg::uint32> (pidRaw);
+            // Avoid re-triggering preset load overwrite while restoring exact saved state
+            if (pid != kPresetId && pid != kLoopUndoId && pid != kLoopClearId && pid != kPanicId)
+            {
+                engine_.setParameter (pid, std::clamp (val, 0.0, 1.0));
+            }
         }
-        gain_ = std::clamp (savedGain, 0.0, 1.0);
+
+        // Optional saved MIDI Chord Looper phrase
+        Steinberg::int32 loopCount = 0;
+        if (streamer.readInt32 (loopCount) && loopCount > 0)
+        {
+            loopCount = std::clamp (loopCount, 0, kMaxLoopEvents);
+            LoopChordEvent evs[kMaxLoopEvents] {};
+            for (Steinberg::int32 i = 0; i < loopCount; ++i)
+            {
+                double beatOffset = 0.0, durationBeats = 1.0;
+                Steinberg::int32 root = 60, q = 0, ext = 0, active = 0;
+                float vel = 0.8f;
+                if (!streamer.readDouble (beatOffset) || !streamer.readDouble (durationBeats) ||
+                    !streamer.readInt32 (root) || !streamer.readFloat (vel) ||
+                    !streamer.readInt32 (q) || !streamer.readInt32 (ext) || !streamer.readInt32 (active))
+                    break;
+                evs[i] = {beatOffset, durationBeats, static_cast<int8_t> (root), vel,
+                          static_cast<uint8_t> (q), static_cast<uint8_t> (ext),
+                          static_cast<uint8_t> (active)};
+            }
+            engine_.setLoopEvents (evs, loopCount);
+        }
     }
 
     return Steinberg::kResultOk;
@@ -323,19 +329,34 @@ Steinberg::tresult PLUGIN_API Processor::setState (Steinberg::IBStream* state)
 //------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Processor::getState (Steinberg::IBStream* state)
 {
-    if (state == nullptr)
-    {
-        return Steinberg::kResultFalse;
-    }
+    if (state == nullptr) return Steinberg::kResultFalse;
 
     Steinberg::IBStreamer streamer (state, kLittleEndian);
-    if (!streamer.writeInt32 (kStateVersion))
+    if (!streamer.writeInt32 (kStateVersion)) return Steinberg::kResultFalse;
+
+    const auto count = static_cast<Steinberg::int32> (kParamSpecs.size ());
+    if (!streamer.writeInt32 (count)) return Steinberg::kResultFalse;
+
+    for (const auto& spec : kParamSpecs)
     {
-        return Steinberg::kResultFalse;
+        if (!streamer.writeInt32 (static_cast<Steinberg::int32> (spec.id))) return Steinberg::kResultFalse;
+        if (!streamer.writeDouble (engine_.getParameter (spec.id))) return Steinberg::kResultFalse;
     }
-    if (!streamer.writeDouble (gain_))
+
+    // Save MIDI Chord Looper phrase
+    const Steinberg::int32 loopCount = static_cast<Steinberg::int32> (engine_.getLoopEventCount ());
+    if (!streamer.writeInt32 (loopCount)) return Steinberg::kResultFalse;
+    const auto* evs = engine_.getLoopEvents ();
+    for (Steinberg::int32 i = 0; i < loopCount; ++i)
     {
-        return Steinberg::kResultFalse;
+        const auto& ev = evs[i];
+        streamer.writeDouble (ev.beatOffset);
+        streamer.writeDouble (ev.durationBeats);
+        streamer.writeInt32 (static_cast<Steinberg::int32> (ev.rootMidi));
+        streamer.writeFloat (ev.velocity);
+        streamer.writeInt32 (static_cast<Steinberg::int32> (ev.chordQuality));
+        streamer.writeInt32 (static_cast<Steinberg::int32> (ev.extMask));
+        streamer.writeInt32 (static_cast<Steinberg::int32> (ev.active));
     }
 
     return Steinberg::kResultOk;

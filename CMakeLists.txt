@@ -38,8 +38,8 @@ list(APPEND CMAKE_MODULE_PATH "${SDK_ROOT}/cmake/modules")
 include(SMTG_VST3_SDK)
 
 project(GoldenOrchid
-    VERSION 0.1.0.0
-    DESCRIPTION "Golden Orchid - Minimal Native VST3 Instrument"
+    VERSION 0.5.0.0
+    DESCRIPTION "Golden Orchid - Harmonic Chord Synth, Looper, Drums & Custom Tape Echo VST3"
     HOMEPAGE_URL "https://github.com/glasstreesnoise-art/golden-orchid"
     LANGUAGES C CXX
 )
@@ -78,6 +78,36 @@ target_sources(golden_orchid
         source/goldenorchidprocessor.cpp
         source/goldenorchidprocessor.h
         source/version.h
+
+        # Harmonic & musical engine
+        source/music/music_types.h
+        source/music/harmony_engine.h
+        source/music/harmony_engine.cpp
+        source/music/performance_engine.h
+        source/music/performance_engine.cpp
+        source/music/bass_engine.h
+        source/music/bass_engine.cpp
+        source/music/chord_looper.h
+        source/music/chord_looper.cpp
+        source/music/drum_sequencer.h
+        source/music/drum_sequencer.cpp
+
+        # Sound & FX DSP engines
+        source/dsp/dsp_utils.h
+        source/dsp/synth_voice.h
+        source/dsp/synth_voice.cpp
+        source/dsp/bass_synth.h
+        source/dsp/bass_synth.cpp
+        source/dsp/drum_synth.h
+        source/dsp/drum_synth.cpp
+        source/dsp/tape_echo.h
+        source/dsp/tape_echo.cpp
+        source/dsp/plate_reverb.h
+        source/dsp/plate_reverb.cpp
+        source/dsp/presets.h
+        source/dsp/presets.cpp
+        source/dsp/instrument_engine.h
+        source/dsp/instrument_engine.cpp
 )
 
 target_include_directories(golden_orchid
@@ -98,9 +128,18 @@ target_link_libraries(golden_orchid
 if(SMTG_WIN)
     target_sources(golden_orchid
         PRIVATE
+            source/gui/goldenorchidview.h
+            source/gui/goldenorchidview.cpp
             resource/goldenorchid.rc
     )
+    target_link_libraries(golden_orchid
+        PRIVATE
+            d2d1
+            dwrite
+            user32
+            gdi32
+    )
     if(MSVC)
-        target_compile_options(golden_orchid PRIVATE /W4 /utf-8)
+        target_compile_options(golden_orchid PRIVATE /W4 /utf-8 /permissive-)
     endif()
 endif()
