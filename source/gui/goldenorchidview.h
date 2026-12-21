@@ -2,6 +2,13 @@
 
 #if defined(_WIN32)
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
 #include "public.sdk/source/common/pluginview.h"
 #include "music/music_types.h"
 
@@ -26,7 +33,7 @@ public:
     Steinberg::tresult PLUGIN_API removed () override;
     Steinberg::tresult PLUGIN_API getSize (Steinberg::ViewRect* size) override;
     Steinberg::tresult PLUGIN_API canResize () override;
-    Steinberg::tresult PLUGIN_API checkSizeConstraint (Steinberg::ViewRect* rect) override;
+    Steinberg::tresult PLUGIN_API checkSizeConstraint (Steinberg::ViewRect* newRect) override;
 
 private:
     static constexpr int kWidth = 1120;

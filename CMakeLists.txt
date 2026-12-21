@@ -139,6 +139,7 @@ if(SMTG_WIN)
             user32
             gdi32
     )
+    target_compile_definitions(golden_orchid PRIVATE NOMINMAX)
     if(MSVC)
         target_compile_options(golden_orchid PRIVATE /W4 /utf-8 /permissive-)
     endif()

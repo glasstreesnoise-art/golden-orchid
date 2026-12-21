@@ -202,11 +202,11 @@ Steinberg::tresult PLUGIN_API GoldenOrchidView::canResize ()
 }
 
 //------------------------------------------------------------------------
-Steinberg::tresult PLUGIN_API GoldenOrchidView::checkSizeConstraint (Steinberg::ViewRect* rect)
+Steinberg::tresult PLUGIN_API GoldenOrchidView::checkSizeConstraint (Steinberg::ViewRect* newRect)
 {
-    if (!rect) return Steinberg::kResultFalse;
-    rect->right = rect->left + kWidth;
-    rect->bottom = rect->top + kHeight;
+    if (!newRect) return Steinberg::kResultFalse;
+    newRect->right = newRect->left + kWidth;
+    newRect->bottom = newRect->top + kHeight;
     return Steinberg::kResultOk;
 }
 

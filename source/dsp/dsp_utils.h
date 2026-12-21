@@ -91,8 +91,8 @@ struct OnePoleSmoother
 
     void setSampleRate (double sr, float timeMs = 8.0f) noexcept
     {
-        const double tau = std::max (0.0005, static_cast<double> (timeMs) * 0.001);
-        coeff = static_cast<float> (1.0 - std::exp (-1.0 / (tau * std::max (8000.0, sr))));
+        const double tau = (std::max) (0.0005, static_cast<double> (timeMs) * 0.001);
+        coeff = static_cast<float> (1.0 - std::exp (-1.0 / (tau * (std::max) (8000.0, sr))));
     }
 
     void reset (float v) noexcept { value = v; }
