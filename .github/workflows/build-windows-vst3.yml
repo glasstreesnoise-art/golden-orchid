@@ -1,0 +1,193 @@
+name: Build Windows x64 VST3
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned official Steinberg VST3 SDK (MIT license) - tag v3.8.1_build_84
+  VST3_SDK_REPO: https://github.com/steinbergmedia/vst3sdk.git
+  VST3_SDK_COMMIT: 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
+  VST3_BASE_COMMIT: fcf9da0bd27a16f7f03773a3a39822f28f5c8477
+  VST3_CMAKE_COMMIT: 054c9143cbb8d47fc4694e473f2ee3b4d951a8f5
+  VST3_PLUGINTERFACES_COMMIT: 4f547e8e102b47de4a8b8aaf343c73b700786372
+  VST3_PUBLIC_SDK_COMMIT: 586dc5e6c8012c3e4b01c79389375cbe96bdb1da
+  PLUGIN_BUNDLE_NAME: Golden Orchid.vst3
+
+jobs:
+  build-windows-x64:
+    name: Windows x64 (MSVC 2022) Release
+    runs-on: windows-2022
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Golden Orchid
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Checkout pinned Steinberg VST3 SDK (MIT)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p extern/vst3sdk
+          git -C extern/vst3sdk init
+          git -C extern/vst3sdk remote add origin "${VST3_SDK_REPO}"
+          git -C extern/vst3sdk fetch --depth 1 origin "${VST3_SDK_COMMIT}"
+          git -C extern/vst3sdk checkout --detach "${VST3_SDK_COMMIT}"
+          git -C extern/vst3sdk submodule update --init --depth 1 base cmake pluginterfaces public.sdk
+
+          verify_sha() {
+            local path="$1"
+            local expected="$2"
+            local actual
+            actual="$(git -C "$path" rev-parse HEAD)"
+            echo "$path: $actual"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::Commit mismatch for $path (expected $expected, got $actual)"
+              exit 1
+            fi
+          }
+
+          verify_sha "extern/vst3sdk" "${VST3_SDK_COMMIT}"
+          verify_sha "extern/vst3sdk/base" "${VST3_BASE_COMMIT}"
+          verify_sha "extern/vst3sdk/cmake" "${VST3_CMAKE_COMMIT}"
+          verify_sha "extern/vst3sdk/pluginterfaces" "${VST3_PLUGINTERFACES_COMMIT}"
+          verify_sha "extern/vst3sdk/public.sdk" "${VST3_PUBLIC_SDK_COMMIT}"
+
+          echo "--- Verifying SDK LICENSE ---"
+          head -n 5 extern/vst3sdk/LICENSE.txt
+          grep -q "MIT License" extern/vst3sdk/LICENSE.txt
+
+      - name: Configure with CMake (Visual Studio 17 2022, x64)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DSMTG_VST3_SDK_DIR="$PWD/extern/vst3sdk" `
+            -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF `
+            -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF `
+            -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF `
+            -DSMTG_CREATE_PLUGIN_LINK=OFF `
+            -DSMTG_CREATE_BUNDLE_FOR_WINDOWS=ON `
+            -DSMTG_CREATE_MODULE_INFO=ON `
+            -DSMTG_RUN_VST_VALIDATOR=ON `
+            -DSMTG_USE_STATIC_CRT=ON
+
+      - name: Build Release (Golden Orchid VST3, moduleinfotool, validator)
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Verify VST3 bundle layout and moduleinfo.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleRoot = Join-Path "build" "VST3\Release\$env:PLUGIN_BUNDLE_NAME"
+          $binaryPath = Join-Path $bundleRoot "Contents\x86_64-win\$env:PLUGIN_BUNDLE_NAME"
+          $moduleInfoPath = Join-Path $bundleRoot "Contents\Resources\moduleinfo.json"
+
+          if (-not (Test-Path $bundleRoot -PathType Container)) {
+            throw "Expected VST3 bundle directory not found: $bundleRoot"
+          }
+          if (-not (Test-Path $binaryPath -PathType Leaf)) {
+            throw "Expected x86_64-win VST3 binary not found: $binaryPath"
+          }
+          if (-not (Test-Path $moduleInfoPath -PathType Leaf)) {
+            throw "Expected moduleinfo.json not found: $moduleInfoPath"
+          }
+
+          Write-Host "=== Bundle contents ==="
+          Get-ChildItem -Recurse $bundleRoot | Select-Object FullName, Length | Format-Table -AutoSize
+
+          Write-Host "=== moduleinfo.json ==="
+          $raw = Get-Content -Raw $moduleInfoPath
+          Write-Host $raw
+          $info = $raw | ConvertFrom-Json
+          $effectClass = $info.Classes | Where-Object { $_.Category -eq "Audio Module Class" }
+          if (-not $effectClass) {
+            throw "moduleinfo.json is missing 'Audio Module Class' entry"
+          }
+          if ($effectClass.Name -ne "Golden Orchid") {
+            throw "Expected Audio Module Class Name 'Golden Orchid', got '$($effectClass.Name)'"
+          }
+          if ($effectClass."Sub Categories" -notcontains "Instrument" -and $effectClass."Sub Categories" -notcontains "Synth") {
+            throw "Expected Instrument/Synth sub categories, got: $($effectClass.'Sub Categories' -join ', ')"
+          }
+
+      - name: Inspect x64 PE binary, exports, and runtime dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) {
+            throw "Could not locate x64 dumpbin.exe"
+          }
+
+          $binaryPath = "build\VST3\Release\$env:PLUGIN_BUNDLE_NAME\Contents\x86_64-win\$env:PLUGIN_BUNDLE_NAME"
+
+          Write-Host "=== PE Headers ==="
+          $headers = & $dumpbin /HEADERS $binaryPath | Out-String
+          Write-Host ($headers -split "`n" | Select-Object -First 40 | Out-String)
+          if ($headers -notmatch "machine \(x64\)") {
+            throw "Binary is not x64 (machine (x64) not found in PE headers)"
+          }
+
+          Write-Host "=== Exported Symbols ==="
+          $exports = & $dumpbin /EXPORTS $binaryPath | Out-String
+          Write-Host $exports
+          foreach ($sym in @("GetPluginFactory", "InitDll", "ExitDll")) {
+            if ($exports -notmatch "\b$sym\b") {
+              throw "Required VST3 export '$sym' not found"
+            }
+          }
+
+          Write-Host "=== Runtime DLL Dependencies ==="
+          $deps = & $dumpbin /DEPENDENTS $binaryPath | Out-String
+          Write-Host $deps
+          if ($deps -match "VCRUNTIME140|MSVCP140") {
+            throw "Unexpected dynamic VC++ runtime dependency detected despite static CRT (/MT)"
+          }
+
+      - name: Run Steinberg VST3 validator (exhaustive)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $validator = Get-ChildItem -Path "build" -Filter "validator.exe" -Recurse |
+            Where-Object { $_.DirectoryName -match "Release$" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $validator) {
+            throw "Could not locate built validator.exe"
+          }
+          $bundleRoot = Resolve-Path "build\VST3\Release\$env:PLUGIN_BUNDLE_NAME"
+          Write-Host "Running: $validator -e $bundleRoot"
+          & $validator -e $bundleRoot
+          if ($LASTEXITCODE -ne 0) {
+            throw "Steinberg VST3 validator failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Stage VST3 bundle and licenses for artifact upload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "dist"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Recurse -Force "build\VST3\Release\$env:PLUGIN_BUNDLE_NAME" "$stage\$env:PLUGIN_BUNDLE_NAME"
+          Copy-Item -Force "LICENSE" "$stage\LICENSE.txt"
+          Copy-Item -Force "extern\vst3sdk\LICENSE.txt" "$stage\VST3_SDK_LICENSE.txt"
+          Copy-Item -Force "README.md" "$stage\README.md"
+
+      - name: Upload Golden Orchid Windows x64 VST3 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Golden-Orchid-Windows-x64-VST3
+          path: dist
+          if-no-files-found: error
+          retention-days: 90

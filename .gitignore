@@ -1,0 +1,23 @@
+# Build directories
+/build/
+/build-*/
+/out/
+
+# External dependencies (fetched at pinned versions in CI / setup)
+/extern/
+
+# Visual Studio / IDE user files
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# Built artifacts
+*.vst3/
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
