@@ -920,6 +920,109 @@ void testSecondPassAuditRegressions ()
     std::printf ("  [OK] Second-pass stability audit regressions verified\n");
 }
 
+void testIdleBitExactSilenceAndLifecycle ()
+{
+    constexpr double sr = 48000.0;
+    constexpr int block = 512;
+    std::vector<float> l (block), r (block);
+
+    // 1. Default startup (Preset 0: Golden Bloom) must produce bit-exact 0.0f silence over 10s with no MIDI
+    {
+        InstrumentEngine eng;
+        eng.prepare (sr, block);
+        float maxPk = 0.0f;
+        for (int b = 0; b < 940; ++b)
+        {
+            eng.processBlock (l.data (), r.data (), block, 110.0, false);
+            maxPk = std::max (maxPk, std::max (computePeak (l), computePeak (r)));
+        }
+        check (maxPk == 0.0f, "Default Preset 0 produces bit-exact silence (0.0) on idle startup");
+    }
+
+    // 2. Dub Drift with max feedback (1.0) and max hiss (1.0) must remain bit-exact 0.0f on idle startup
+    {
+        InstrumentEngine eng;
+        eng.prepare (sr, block);
+        eng.setParameter (kEchoEnableId, 1.0);
+        eng.setParameter (kEchoModeId, stepToNorm (3, 3)); // Dub Drift
+        eng.setParameter (kEchoFeedbackId, 1.0);
+        eng.setParameter (kEchoHissId, 1.0);
+        eng.setParameter (kEchoMixId, 0.5);
+        float maxPk = 0.0f;
+        for (int b = 0; b < 940; ++b)
+        {
+            eng.processBlock (l.data (), r.data (), block, 110.0, false);
+            maxPk = std::max (maxPk, std::max (computePeak (l), computePeak (r)));
+        }
+        check (maxPk == 0.0f, "Dub Drift with max feedback & hiss stays bit-exact silent with no MIDI");
+    }
+
+    // 3. Repeated prepare/reset cycles (simulating host re-init/reactivation) stay silent without MIDI,
+    //    and return to bit-exact silence immediately after reset even following loud playback
+    {
+        InstrumentEngine eng;
+        for (double testSr : {44100.0, 48000.0, 96000.0, 48000.0})
+        {
+            eng.prepare (testSr, block);
+            float idlePk = 0.0f;
+            for (int b = 0; b < 20; ++b)
+            {
+                eng.processBlock (l.data (), r.data (), block, 120.0, false);
+                idlePk = std::max (idlePk, std::max (computePeak (l), computePeak (r)));
+            }
+            check (idlePk == 0.0f, "Repeated prepare() stays bit-exact silent before MIDI");
+
+            eng.handleNoteOn (60, 0.9f);
+            float notePk = 0.0f;
+            for (int b = 0; b < 12; ++b)
+            {
+                eng.processBlock (l.data (), r.data (), block, 120.0, true);
+                notePk = std::max (notePk, std::max (computePeak (l), computePeak (r)));
+            }
+            check (notePk > 0.01f, "Note after repeated prepare() produces audible output");
+
+            eng.reset ();
+            float postResetPk = 0.0f;
+            for (int b = 0; b < 20; ++b)
+            {
+                eng.processBlock (l.data (), r.data (), block, 120.0, false);
+                postResetPk = std::max (postResetPk, std::max (computePeak (l), computePeak (r)));
+            }
+            check (postResetPk == 0.0f, "reset() restores bit-exact silence immediately after active note");
+        }
+    }
+
+    // 4. After a real note + release with moderate echo/reverb, output decays cleanly back to silence
+    {
+        InstrumentEngine eng;
+        eng.prepare (sr, block);
+        eng.setParameter (kSynthReleaseId, 0.08);
+        eng.setParameter (kEchoFeedbackId, 0.30);
+        eng.setParameter (kEchoHissId, 0.08);
+        eng.setParameter (kReverbMixId, 0.15);
+        eng.setParameter (kReverbDecayId, 0.25);
+        eng.handleNoteOn (64, 0.85f);
+        float activePk = 0.0f;
+        for (int b = 0; b < 10; ++b)
+        {
+            eng.processBlock (l.data (), r.data (), block, 120.0, true);
+            activePk = std::max (activePk, std::max (computePeak (l), computePeak (r)));
+        }
+        check (activePk > 0.01f, "Note produces sound before release");
+        eng.handleNoteOff (64);
+        float tailPk = 0.0f;
+        for (int b = 0; b < 800; ++b) // ~8.5s tail
+        {
+            eng.processBlock (l.data (), r.data (), block, 120.0, false);
+            if (b >= 760)
+                tailPk = std::max (tailPk, std::max (computePeak (l), computePeak (r)));
+        }
+        check (tailPk < 1.0e-5f, "Output decays cleanly back to silence after note release");
+    }
+
+    std::printf ("  [OK] Bit-exact idle silence & repeated prepare/reset lifecycle verified\n");
+}
+
 } // namespace
 
 int main ()
@@ -940,6 +1043,7 @@ int main ()
     testConcurrentTelemetry ();
     testLifecycleResetAndPanic ();
     testSecondPassAuditRegressions ();
+    testIdleBitExactSilenceAndLifecycle ();
     std::printf ("=== Result: %d passed, %d failed ===\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
 }
