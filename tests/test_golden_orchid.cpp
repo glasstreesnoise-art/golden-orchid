@@ -718,6 +718,208 @@ void testLifecycleResetAndPanic ()
     std::printf ("  [OK] Lifecycle prepare/reset/re-prepare/panic verified\n");
 }
 
+void testSecondPassAuditRegressions ()
+{
+    const float fnan = std::numeric_limits<float>::quiet_NaN ();
+    const float finf = std::numeric_limits<float>::infinity ();
+    const double dnan = std::numeric_limits<double>::quiet_NaN ();
+    constexpr double sr = 48000.0;
+    constexpr int block = 256;
+    std::vector<float> l (block), r (block);
+
+    // 1. Out-of-order chord release (press 60, press 64, release 64, release 60 -> must silence cleanly)
+    {
+        InstrumentEngine eng;
+        eng.prepare (sr, block);
+        eng.setParameter (kPerfModeId, 0.0); // Off
+        eng.setParameter (kLatchId, 0.0);
+        eng.setParameter (kEchoEnableId, 0.0);
+        eng.setParameter (kReverbMixId, 0.0);
+        eng.setParameter (kSynthReleaseId, 0.02);
+        eng.setParameter (kBassModeId, 0.0);
+        eng.handleNoteOn (60, 0.85f);
+        eng.handleNoteOn (64, 0.85f);
+        eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        eng.handleNoteOff (64); // release newest (heldRoot_) first
+        eng.handleNoteOff (60); // release older note last
+        for (int b = 0; b < 40; ++b)
+            eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        UiTelemetry t {};
+        eng.copyTelemetry (t);
+        check (t.activeVoices == 0 && computePeak (l) < 0.001f,
+               "Out-of-order chord NoteOff releases all voices cleanly");
+    }
+
+    // 2. Duplicate NoteOn on same pitch followed by single NoteOff releases cleanly
+    {
+        InstrumentEngine eng;
+        eng.prepare (sr, block);
+        eng.setParameter (kPerfModeId, 0.0);
+        eng.setParameter (kLatchId, 0.0);
+        eng.setParameter (kEchoEnableId, 0.0);
+        eng.setParameter (kReverbMixId, 0.0);
+        eng.setParameter (kSynthReleaseId, 0.02);
+        eng.setParameter (kBassModeId, 0.0);
+        eng.handleNoteOn (60, 0.85f);
+        eng.handleNoteOn (60, 0.85f);
+        eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        eng.handleNoteOff (60);
+        for (int b = 0; b < 40; ++b)
+            eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        UiTelemetry t {};
+        eng.copyTelemetry (t);
+        check (t.activeVoices == 0 && computePeak (l) < 0.001f,
+               "Duplicate chord NoteOn + single NoteOff releases cleanly");
+    }
+
+    // 3. Switching PlayTier between Direct and Advanced while holding notes leaves zero stuck notes
+    {
+        InstrumentEngine eng;
+        eng.prepare (sr, block);
+        eng.setParameter (kPerfModeId, 0.0);
+        eng.setParameter (kEchoEnableId, 0.0);
+        eng.setParameter (kReverbMixId, 0.0);
+        eng.setParameter (kSynthReleaseId, 0.02);
+        eng.setParameter (kPlayTierId, stepToNorm (3, 3)); // Direct
+        eng.handleNoteOn (60, 0.85f);
+        eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        eng.setParameter (kPlayTierId, stepToNorm (1, 3)); // Switch to Advanced while held
+        eng.handleNoteOff (60);
+        for (int b = 0; b < 40; ++b)
+            eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        UiTelemetry t {};
+        eng.copyTelemetry (t);
+        check (t.activeVoices == 0 && computePeak (l) < 0.001f,
+               "Switching PlayTier Direct->Advanced while held leaves no stuck notes");
+
+        eng.handleNoteOn (62, 0.85f);
+        eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        eng.setParameter (kPlayTierId, stepToNorm (3, 3)); // Switch back to Direct while held
+        eng.handleNoteOff (62);
+        for (int b = 0; b < 40; ++b)
+            eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        eng.copyTelemetry (t);
+        check (t.activeVoices == 0 && computePeak (l) < 0.001f,
+               "Switching PlayTier Advanced->Direct while held leaves no stuck notes");
+    }
+
+    // 4. Disabling BassMode while holding a note in Direct mode releases bass note cleanly
+    {
+        InstrumentEngine eng;
+        eng.prepare (sr, block);
+        eng.setParameter (kPlayTierId, stepToNorm (3, 3)); // Direct
+        eng.setParameter (kSynthLevelId, 0.0);
+        eng.setParameter (kEchoEnableId, 0.0);
+        eng.setParameter (kReverbMixId, 0.0);
+        eng.setParameter (kBassModeId, stepToNorm (1, 4)); // Follow
+        eng.handleNoteOn (60, 0.85f);
+        eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        eng.setParameter (kBassModeId, 0.0); // Off while still holding note 60
+        for (int b = 0; b < 60; ++b)
+            eng.processBlock (l.data (), r.data (), block, 120.0, true);
+        check (computePeak (l) < 0.001f,
+               "Disabling BassMode in Direct mode silences bass note cleanly");
+    }
+
+    // 5. ChordLooper shrinking length 8 bars -> 1 bar wraps playhead cleanly with fmod
+    {
+        ChordLooper looper;
+        LooperParams lp;
+        lp.lengthBars = 8; // 32 beats
+        lp.bpm = 120.0;
+        looper.setMode (LooperMode::Playing, lp);
+        LoopChordEvent ev {0.0, 1.0, 60, 0.85f, 0, 0, 1};
+        looper.loadEvents (&ev, 1);
+        ChordLooper::PlaybackEvent outEvs[16];
+        // Advance to beat ~20
+        for (int i = 0; i < 10; ++i)
+            looper.process (sr, 48000, lp, outEvs, 16);
+        check (looper.progress () > 15.0f, "Looper advanced into 8-bar loop");
+        // Shrink to 1 bar (4 beats) -> must wrap straight into [0, 4) in one block
+        lp.lengthBars = 1;
+        looper.process (sr, 64, lp, outEvs, 16);
+        check (looper.progress () >= 0.0f && looper.progress () < 4.0f,
+               "Looper wraps playhead cleanly into [0, 4) after shrinking 8->1 bars");
+    }
+
+    // 6. ChordLooper::loadEvents exits armed Recording state cleanly
+    {
+        ChordLooper looper;
+        LooperParams lp;
+        lp.lengthBars = 2;
+        lp.bpm = 120.0;
+        looper.setMode (LooperMode::Recording, lp);
+        check (looper.isArmed (), "Looper starts armed in Recording mode");
+        LoopChordEvent ev {0.0, 1.0, 60, 0.85f, 0, 0, 1};
+        looper.loadEvents (&ev, 1);
+        check (!looper.isArmed () && looper.mode () == LooperMode::Playing,
+               "loadEvents(non-empty) clears armed Recording -> Playing");
+        looper.setMode (LooperMode::Recording, lp);
+        looper.loadEvents (nullptr, 0);
+        check (!looper.isArmed () && looper.mode () == LooperMode::Stopped,
+               "loadEvents(empty) clears armed Recording -> Stopped");
+    }
+
+    // 7. Direct DSP NaN/Inf & extreme sample-rate fuzz (TapeEcho, PolySynth FM, BassSynth, DrumSynth, PlateReverb)
+    {
+        TapeEcho echo;
+        echo.prepare (1e9); // falls back cleanly to 44100
+        TapeEchoParams ep;
+        ep.enabled = true;
+        ep.timeNorm = fnan;
+        ep.feedback = finf;
+        ep.saturation = fnan;
+        ep.wear = finf;
+        ep.wow = fnan;
+        ep.flutter = finf;
+        ep.hiss = fnan;
+        ep.mix = 0.5f;
+        ep.bpm = dnan;
+        std::fill (l.begin (), l.end (), 0.0f);
+        std::fill (r.begin (), r.end (), 0.0f);
+        l[0] = fnan;
+        r[0] = finf;
+        std::vector<float> sendL (block, fnan), sendR (block, -finf);
+        echo.processBlock (l.data (), r.data (), sendL.data (), sendR.data (), block, ep);
+        check (allFinite (l) && allFinite (r), "Direct TapeEcho NaN/Inf fuzz produces finite output");
+
+        PolySynthEngine synth;
+        synth.prepare (1e9);
+        SynthParams sp;
+        sp.engine = SynthEngineType::FM;
+        sp.tone = fnan;
+        synth.noteOn (60, 0.85f, sp);
+        std::fill (l.begin (), l.end (), 0.0f);
+        std::fill (r.begin (), r.end (), 0.0f);
+        synth.processBlock (l.data (), r.data (), block, sp);
+        check (allFinite (l) && allFinite (r), "Direct PolySynth FM tone=NaN fuzz stays finite");
+
+        BassSynth bs;
+        bs.prepare (dnan);
+        PlateReverb rev;
+        rev.prepare (1e9);
+        DrumSynth ds;
+        ds.prepare (1e9);
+        ds.trigger (kDrumSnare, 0.8f);
+        ds.processBlock (l.data (), r.data (), nullptr, nullptr, block, 0.0f, DrumSynthParams {});
+        rev.processBlock (l.data (), r.data (), block, ReverbParams {});
+        check (allFinite (l) && allFinite (r), "Direct Bass/Drum/Reverb extreme SR prepare stays finite");
+
+        dsp::OnePoleSmoother sm;
+        sm.reset (0.5f);
+        check (std::isfinite (sm.process (fnan)) && sm.process (fnan) == 0.5f,
+               "OnePoleSmoother ignores NaN target");
+        dsp::OnePoleLP lp;
+        lp.setCutoff (1000.0f, 48000.0f);
+        check (std::isfinite (lp.process (fnan)), "OnePoleLP sanitizes NaN input");
+        dsp::OnePoleHP hp;
+        hp.setCutoff (100.0f, 48000.0f);
+        check (std::isfinite (hp.process (finf)), "OnePoleHP sanitizes Inf input");
+    }
+
+    std::printf ("  [OK] Second-pass stability audit regressions verified\n");
+}
+
 } // namespace
 
 int main ()
@@ -737,6 +939,7 @@ int main ()
     testRobustnessAndSanitization ();
     testConcurrentTelemetry ();
     testLifecycleResetAndPanic ();
+    testSecondPassAuditRegressions ();
     std::printf ("=== Result: %d passed, %d failed ===\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
 }
