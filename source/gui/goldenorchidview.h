@@ -35,6 +35,9 @@ public:
     Steinberg::tresult PLUGIN_API canResize () override;
     Steinberg::tresult PLUGIN_API checkSizeConstraint (Steinberg::ViewRect* newRect) override;
 
+    // Called by Controller::terminate() / destructor to avoid dangling Controller*
+    void detachController () noexcept;
+
 private:
     static constexpr int kWidth = 1120;
     static constexpr int kHeight = 680;

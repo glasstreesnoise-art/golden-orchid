@@ -15,6 +15,7 @@
 #include "public.sdk/source/vst/vstparameters.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -222,6 +223,30 @@ void Controller::registerAllParameters ()
 }
 
 //------------------------------------------------------------------------
+Controller::~Controller ()
+{
+    detachAllViews ();
+}
+
+//------------------------------------------------------------------------
+void Controller::detachAllViews () noexcept
+{
+    std::vector<GoldenOrchidView*> toDetach;
+    {
+        std::lock_guard<std::mutex> lock (viewsMutex_);
+        toDetach.swap (activeViews_);
+    }
+#if defined(_WIN32)
+    for (auto* v : toDetach)
+    {
+        if (v) v->detachController ();
+    }
+#else
+    (void)toDetach;
+#endif
+}
+
+//------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Controller::initialize (Steinberg::FUnknown* context)
 {
     const auto result = EditController::initialize (context);
@@ -233,7 +258,7 @@ Steinberg::tresult PLUGIN_API Controller::initialize (Steinberg::FUnknown* conte
 //------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Controller::terminate ()
 {
-    activeView_ = nullptr;
+    detachAllViews ();
     return EditController::terminate ();
 }
 
@@ -241,13 +266,14 @@ Steinberg::tresult PLUGIN_API Controller::terminate ()
 Steinberg::tresult PLUGIN_API Controller::setParamNormalized (Steinberg::Vst::ParamID tag,
                                                              Steinberg::Vst::ParamValue value)
 {
-    const auto res = EditController::setParamNormalized (tag, value);
-    return res;
+    if (!std::isfinite (value)) return Steinberg::kInvalidArgument;
+    return EditController::setParamNormalized (tag, std::clamp (value, 0.0, 1.0));
 }
 
 //------------------------------------------------------------------------
 void Controller::setParamFromGui (Steinberg::Vst::ParamID tag, double normValue)
 {
+    if (!std::isfinite (normValue)) return;
     const double clamped = std::clamp (normValue, 0.0, 1.0);
     beginEdit (tag);
     setParamNormalized (tag, clamped);
@@ -259,7 +285,12 @@ void Controller::setParamFromGui (Steinberg::Vst::ParamID tag, double normValue)
 void Controller::applyPresetFromGui (int presetIndex)
 {
     if (applyingPreset_) return;
-    applyingPreset_ = true;
+    struct Guard
+    {
+        bool& flag;
+        explicit Guard (bool& f) : flag (f) { flag = true; }
+        ~Guard () { flag = false; }
+    } guard (applyingPreset_);
 
     const int idx = std::clamp (presetIndex, 0, getFactoryPresetCount () - 1);
     const auto& p = getFactoryPreset (idx);
@@ -317,8 +348,6 @@ void Controller::applyPresetFromGui (int presetIndex)
         setParamFromGui (kReverbMixId, p.revMix);
         setParamFromGui (kReverbDecayId, p.revDecay);
     }
-
-    applyingPreset_ = false;
 }
 
 //------------------------------------------------------------------------
@@ -371,6 +400,28 @@ void Controller::sendGuiLoopClear ()
 }
 
 //------------------------------------------------------------------------
+void Controller::requestTelemetryFromProcessor ()
+{
+    if (auto* msg = allocateMessage ())
+    {
+        msg->setMessageID ("PollTelemetry");
+        sendMessage (msg);
+        msg->release ();
+    }
+}
+
+//------------------------------------------------------------------------
+void Controller::syncLoopStateFromTelemetry (uint8_t loopState)
+{
+    // Called only on the UI thread (from WM_TIMER) so EditController is never mutated off-thread.
+    const int32_t st = static_cast<int32_t> (loopState & 3u);
+    if (normToStep (getParamNormalized (kLoopStateId), 3) != st)
+    {
+        EditController::setParamNormalized (kLoopStateId, stepToNorm (st, 3));
+    }
+}
+
+//------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API Controller::notify (Steinberg::Vst::IMessage* message)
 {
     if (message && message->getMessageID () && std::strcmp (message->getMessageID (), "Telemetry") == 0)
@@ -382,18 +433,9 @@ Steinberg::tresult PLUGIN_API Controller::notify (Steinberg::Vst::IMessage* mess
             if (attrs->getBinary ("data", ptr, size) == Steinberg::kResultOk &&
                 ptr != nullptr && size == sizeof (UiTelemetry))
             {
-                uint8_t loopState = 0;
-                {
-                    std::lock_guard<std::mutex> lock (telemetryMutex_);
-                    std::memcpy (&telemetry_, ptr, sizeof (UiTelemetry));
-                    loopState = telemetry_.loopState;
-                }
-                // Mirror auto-wrap transitions (e.g. Rec -> Play) without firing performEdit back to Processor
-                const double syncedLoopNorm = stepToNorm (static_cast<int32_t> (loopState & 3u), 3);
-                if (normToStep (getParamNormalized (kLoopStateId), 3) != static_cast<int32_t> (loopState & 3u))
-                {
-                    EditController::setParamNormalized (kLoopStateId, syncedLoopNorm);
-                }
+                std::lock_guard<std::mutex> lock (telemetryMutex_);
+                std::memcpy (&telemetry_, ptr, sizeof (UiTelemetry));
+                telemetry_.chordName[sizeof (telemetry_.chordName) - 1] = '\0';
             }
         }
         return Steinberg::kResultOk;
@@ -411,7 +453,8 @@ void Controller::copyTelemetry (UiTelemetry& out) const noexcept
 //------------------------------------------------------------------------
 void Controller::unregisterView (GoldenOrchidView* view) noexcept
 {
-    if (activeView_ == view) activeView_ = nullptr;
+    std::lock_guard<std::mutex> lock (viewsMutex_);
+    activeViews_.erase (std::remove (activeViews_.begin (), activeViews_.end (), view), activeViews_.end ());
 }
 
 //------------------------------------------------------------------------
@@ -427,7 +470,8 @@ Steinberg::tresult PLUGIN_API Controller::setComponentState (Steinberg::IBStream
     {
         double savedGain = kDefaultGain;
         if (!streamer.readDouble (savedGain)) return Steinberg::kResultFalse;
-        setParamNormalized (kGainId, std::clamp (savedGain, 0.0, 1.0));
+        const double safe = std::isfinite (savedGain) ? std::clamp (savedGain, 0.0, 1.0) : kDefaultGain;
+        setParamNormalized (kGainId, safe);
         return Steinberg::kResultOk;
     }
 
@@ -443,7 +487,10 @@ Steinberg::tresult PLUGIN_API Controller::setComponentState (Steinberg::IBStream
             double val = 0.0;
             if (!streamer.readInt32 (pidRaw) || !streamer.readDouble (val))
                 return Steinberg::kResultFalse;
-            setParamNormalized (static_cast<Steinberg::uint32> (pidRaw), std::clamp (val, 0.0, 1.0));
+            const auto pid = static_cast<Steinberg::uint32> (pidRaw);
+            if (pid == kLoopUndoId || pid == kLoopClearId || pid == kPanicId) continue;
+            if (!std::isfinite (val)) continue;
+            setParamNormalized (pid, std::clamp (val, 0.0, 1.0));
         }
     }
 
@@ -457,7 +504,8 @@ Steinberg::IPlugView* PLUGIN_API Controller::createView (Steinberg::FIDString na
     if (name && Steinberg::FIDStringsEqual (name, Steinberg::Vst::ViewType::kEditor))
     {
         auto* view = new GoldenOrchidView (this);
-        activeView_ = view;
+        std::lock_guard<std::mutex> lock (viewsMutex_);
+        activeViews_.push_back (view);
         return view;
     }
 #else

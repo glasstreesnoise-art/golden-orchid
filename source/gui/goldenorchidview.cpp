@@ -204,6 +204,18 @@ GoldenOrchidView::~GoldenOrchidView ()
 }
 
 //------------------------------------------------------------------------
+void GoldenOrchidView::detachController () noexcept
+{
+    controller_ = nullptr;
+    dragIdx_ = -1;
+    pressedKey_ = -1;
+    if (hwnd_ && IsWindow (hwnd_))
+    {
+        KillTimer (hwnd_, kTimerId);
+    }
+}
+
+//------------------------------------------------------------------------
 Steinberg::tresult PLUGIN_API GoldenOrchidView::isPlatformTypeSupported (Steinberg::FIDString type)
 {
     if (type && std::strcmp (type, Steinberg::kPlatformTypeHWND) == 0)

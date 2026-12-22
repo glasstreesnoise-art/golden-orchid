@@ -3,7 +3,9 @@
 #include "dsp/instrument_engine.h"
 #include "public.sdk/source/vst/vstaudioeffect.h"
 
+#include <array>
 #include <atomic>
+#include <mutex>
 
 namespace GoldenOrchid {
 
@@ -34,19 +36,52 @@ public:
     Steinberg::tresult PLUGIN_API notify (Steinberg::Vst::IMessage* message) override;
 
 private:
-    void sendTelemetryIfDue () noexcept;
+    static constexpr int kMaxParamId = 128;
+    static constexpr int kScratchFrames = 2048;
+    static constexpr uint32_t kGuiNoteQueueSize = 32; // power of 2
+
+    void pushGuiNote (int32_t pitch, bool isOn) noexcept;
+    void flushGuiActions () noexcept;
+    void applyPendingStateIfAny () noexcept;
+    void syncShadowStateAfterProcess () noexcept;
+    void clearPendingGuiActions () noexcept;
+    void dispatchMidiEventsNoAudio (Steinberg::Vst::IEventList* events) noexcept;
+    void renderAudioSlice (float* outL, float* outR, Steinberg::int32 numFrames,
+                           Steinberg::Vst::IEventList* events, Steinberg::int32& eventCursor,
+                           Steinberg::int32 blockOffset, double hostBpm, bool hostPlaying) noexcept;
 
     InstrumentEngine engine_ {};
     double sampleRate_ {44100.0};
     double lastHostBpm_ {110.0};
-    int32_t samplesSinceTelemetry_ {0};
+    std::atomic<bool> isActive_ {false};
+    std::atomic<bool> replyingTelemetry_ {false};
 
-    // Pending triggers from GUI (atomic, real-time safe, immune to parameter coalescing)
-    std::atomic<int32_t> pendingGuiNoteOn_ {-1};
-    std::atomic<int32_t> pendingGuiNoteOff_ {-1};
+    // Pre-allocated scratch buffers for kSample64 (double) and mono output conversion (zero alloc in process)
+    std::array<float, kScratchFrames> scratchL_ {};
+    std::array<float, kScratchFrames> scratchR_ {};
+
+    // Lock-free SPSC queue for GUI mini-keyboard triggers (never drops rapid clicks or NoteOffs)
+    std::array<std::atomic<uint16_t>, kGuiNoteQueueSize> guiNoteQueue_ {};
+    std::atomic<uint32_t> guiNoteWrite_ {0};
+    std::atomic<uint32_t> guiNoteRead_ {0};
     std::atomic<bool> pendingGuiPanic_ {false};
     std::atomic<bool> pendingGuiLoopUndo_ {false};
     std::atomic<bool> pendingGuiLoopClear_ {false};
+
+    // Thread-safe state handoff between host/UI (setState/getState) and audio thread (process)
+    std::mutex stateMutex_ {};
+    std::array<std::atomic<double>, kMaxParamId> shadowParams_ {};
+    std::array<double, kMaxParamId> pendingParams_ {};
+    std::array<uint8_t, kMaxParamId> pendingParamMask_ {};
+    int32_t pendingPresetIndex_ {-1};
+    std::array<LoopChordEvent, kMaxLoopEvents> pendingLoopEvents_ {};
+    int32_t pendingLoopCount_ {0};
+    bool hasPendingLoop_ {false};
+    std::atomic<uint32_t> pendingStateSeq_ {0};
+    uint32_t appliedStateSeq_ {0};
+
+    std::array<LoopChordEvent, kMaxLoopEvents> shadowLoopEvents_ {};
+    int32_t shadowLoopCount_ {0};
 };
 
 } // namespace GoldenOrchid

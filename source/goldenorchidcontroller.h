@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <vector>
 
 namespace GoldenOrchid {
 
@@ -14,7 +15,7 @@ class Controller final : public Steinberg::Vst::EditController
 {
 public:
     Controller () = default;
-    ~Controller () override = default;
+    ~Controller () override;
 
     static Steinberg::FUnknown* createInstance (void* /*context*/)
     {
@@ -29,22 +30,26 @@ public:
     Steinberg::tresult PLUGIN_API notify (Steinberg::Vst::IMessage* message) override;
     Steinberg::IPlugView* PLUGIN_API createView (Steinberg::FIDString name) override;
 
-    // Helpers invoked by our custom GUI
+    // Helpers invoked by our custom GUI (UI thread only)
     void setParamFromGui (Steinberg::Vst::ParamID tag, double normValue);
     void applyPresetFromGui (int presetIndex);
     void sendGuiNote (int pitch, bool isOn);
     void sendGuiPanic ();
     void sendGuiLoopUndo ();
     void sendGuiLoopClear ();
+    void requestTelemetryFromProcessor ();
+    void syncLoopStateFromTelemetry (uint8_t loopState);
     void copyTelemetry (UiTelemetry& out) const noexcept;
     void unregisterView (GoldenOrchidView* view) noexcept;
 
 private:
     void registerAllParameters ();
+    void detachAllViews () noexcept;
 
     mutable std::mutex telemetryMutex_ {};
     UiTelemetry telemetry_ {};
-    GoldenOrchidView* activeView_ {nullptr};
+    mutable std::mutex viewsMutex_ {};
+    std::vector<GoldenOrchidView*> activeViews_ {};
     bool applyingPreset_ {false};
 };
 
