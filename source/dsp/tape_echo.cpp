@@ -50,9 +50,7 @@ const char* TapeEcho::headComboName (int idx) noexcept
 //------------------------------------------------------------------------
 void TapeEcho::prepare (double sampleRate) noexcept
 {
-    sampleRate_ = (std::isfinite (sampleRate) && sampleRate > 8000.0 && sampleRate <= 768000.0)
-                      ? sampleRate
-                      : 44100.0;
+    sampleRate_ = dsp::safeSampleRate (sampleRate);
     srF_ = static_cast<float> (sampleRate_);
 
     // Allocate power-of-2 delay buffer >= 2.6 seconds (max 96k/192k safe)
@@ -106,21 +104,22 @@ float TapeEcho::readHermite (const std::vector<float>& buf, float delaySamples) 
 //------------------------------------------------------------------------
 float TapeEcho::computeBaseDelayMs (const TapeEchoParams& params) const noexcept
 {
+    const float safeTime = dsp::clampf (params.timeNorm, 0.0f, 1.0f);
     if (params.tempoSync)
     {
-        const double bpm = std::clamp (params.bpm, 40.0, 240.0);
-        const int idx = std::clamp (static_cast<int> (params.timeNorm * 7.99f), 0, 7);
+        const double bpm = std::isfinite (params.bpm) ? std::clamp (params.bpm, 40.0, 240.0) : 110.0;
+        const int idx = std::clamp (static_cast<int> (safeTime * 7.99f), 0, 7);
         const double ms = (60000.0 / bpm) * static_cast<double> (kSyncBeats[idx]);
         return dsp::clampf (static_cast<float> (ms), 40.0f, 1650.0f);
     }
-    return dsp::normToExp (params.timeNorm, 45.0f, 1250.0f);
+    return dsp::normToExp (safeTime, 45.0f, 1250.0f);
 }
 
 //------------------------------------------------------------------------
 void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, const float* extraSendR,
                              int numSamples, const TapeEchoParams& params) noexcept
 {
-    if (bufL_.empty () || bufMask_ <= 0) return;
+    if (!ioL || !ioR || numSamples <= 0 || bufL_.empty () || bufMask_ <= 0) return;
 
     const bool active = params.enabled;
     const auto& hc = kHeadCombos[std::clamp (params.headCombo, 0, 10)];
@@ -161,24 +160,30 @@ void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, co
     hpL_.setCutoff (hpCut, srF_);
     hpR_.setCutoff (hpCut, srF_);
 
-    const float fb = dsp::clampf (params.feedback * modeMaxFb, 0.0f, 1.06f);
-    const float satDrive = dsp::clampf ((params.saturation * 0.95f + wear * 0.25f) * modeSatBias, 0.0f, 1.6f);
+    const float safeFb = dsp::clampf (params.feedback, 0.0f, 1.0f);
+    const float safeSat = dsp::clampf (params.saturation, 0.0f, 1.0f);
+    const float safeWow = dsp::clampf (params.wow, 0.0f, 1.0f);
+    const float safeFlutter = dsp::clampf (params.flutter, 0.0f, 1.0f);
+    const float safeHiss = dsp::clampf (params.hiss, 0.0f, 1.0f);
+
+    const float fb = dsp::clampf (safeFb * modeMaxFb, 0.0f, 1.06f);
+    const float satDrive = dsp::clampf ((safeSat * 0.95f + wear * 0.25f) * modeSatBias, 0.0f, 1.6f);
     const float wowInc = (dsp::kTwoPiF * 0.42f) / srF_;
     const float flutterInc = (dsp::kTwoPiF * 5.8f) / srF_;
-    const float wowDepthSamples = srF_ * 0.0038f * params.wow * modeModScale;
-    const float flutterDepthSamples = srF_ * 0.00085f * params.flutter * modeModScale;
+    const float wowDepthSamples = srF_ * 0.0038f * safeWow * modeModScale;
+    const float flutterDepthSamples = srF_ * 0.00085f * safeFlutter * modeModScale;
     const float spread = dsp::clampf (params.stereoSpread, 0.0f, 1.0f);
-    const float hissAmp = params.hiss * 0.0045f * (0.4f + wear * 1.2f);
+    const float hissAmp = safeHiss * 0.0045f * (0.4f + wear * 1.2f);
     const float targetMix = active ? dsp::clampf (params.mix, 0.0f, 1.0f) : 0.0f;
 
     float blockPeak = 0.0f;
 
     for (int i = 0; i < numSamples; ++i)
     {
-        const float dryL = ioL[i];
-        const float dryR = ioR[i];
-        const float inL = dryL + (extraSendL ? extraSendL[i] : 0.0f);
-        const float inR = dryR + (extraSendR ? extraSendR[i] : 0.0f);
+        const float dryL = dsp::sanitizeSample (ioL[i]);
+        const float dryR = dsp::sanitizeSample (ioR[i]);
+        const float inL = dryL + (extraSendL ? dsp::sanitizeSample (extraSendL[i]) : 0.0f);
+        const float inR = dryR + (extraSendR ? dsp::sanitizeSample (extraSendR[i]) : 0.0f);
 
         // Smooth tape transport speed glide
         const float curMs = delayMsSm_.process (targetMs);

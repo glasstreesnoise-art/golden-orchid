@@ -12,7 +12,7 @@ namespace GoldenOrchid {
 //------------------------------------------------------------------------
 void PolySynthEngine::prepare (double sampleRate) noexcept
 {
-    sampleRate_ = (sampleRate > 8000.0) ? sampleRate : 44100.0;
+    sampleRate_ = dsp::safeSampleRate (sampleRate);
     srF_ = static_cast<float> (sampleRate_);
     cutoffSm_.setSampleRate (sampleRate_, 10.0f);
     levelSm_.setSampleRate (sampleRate_, 10.0f);
@@ -203,7 +203,8 @@ float PolySynthEngine::renderFM (SynthVoice& v, const SynthParams& params, float
     const float baseInc = (dsp::kTwoPiF * f0) / srF_;
 
     // Select 1 of 4 classic FM algorithms from Tone parameter
-    const int algo = std::clamp (static_cast<int> (params.tone * 3.99f), 0, 3);
+    const float safeTone = dsp::clampf (params.tone, 0.0f, 1.0f);
+    const int algo = std::clamp (static_cast<int> (safeTone * 3.99f), 0, 3);
     const float bright = 0.35f + params.cutoff * 2.2f;
     const float idxScale = (0.4f + params.reso * 2.4f + params.filterEnv * envM * 2.0f) * v.velocity * bright;
 

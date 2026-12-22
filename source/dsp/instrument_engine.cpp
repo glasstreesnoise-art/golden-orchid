@@ -24,9 +24,7 @@ InstrumentEngine::InstrumentEngine ()
 //------------------------------------------------------------------------
 void InstrumentEngine::prepare (double sampleRate, int /*maxBlockSize*/) noexcept
 {
-    sampleRate_ = (std::isfinite (sampleRate) && sampleRate > 8000.0 && sampleRate <= 768000.0)
-                      ? sampleRate
-                      : 44100.0;
+    sampleRate_ = dsp::safeSampleRate (sampleRate);
     synth_.prepare (sampleRate_);
     bassSynth_.prepare (sampleRate_);
     drumSynth_.prepare (sampleRate_);
@@ -50,6 +48,7 @@ void InstrumentEngine::reset () noexcept
     reverb_.reset ();
     heldRoot_ = -1;
     heldNoteCount_ = 0;
+    chordHeld_.fill (0);
     directHeld_.fill (0);
     lastDirectBassPitch_ = -1;
     lastLoopTriggerRoot_ = -1;
@@ -104,6 +103,23 @@ void InstrumentEngine::setParameter (uint32_t paramId, double normValue) noexcep
         const int idx = normToStep (clamped, kNumFactoryPresets - 1);
         const int prevIdx = normToStep (prev, kNumFactoryPresets - 1);
         if (idx != prevIdx) loadFactoryPreset (idx);
+    }
+    else if (paramId == kPlayTierId)
+    {
+        const bool wasDirect = (static_cast<PlayTier> (normToStep (prev, 3)) == PlayTier::Direct);
+        const bool isDirect = (static_cast<PlayTier> (normToStep (clamped, 3)) == PlayTier::Direct);
+        if (wasDirect != isDirect && (heldNoteCount_ > 0 || lastDirectBassPitch_ >= 0))
+        {
+            panic ();
+        }
+    }
+    else if (paramId == kBassModeId)
+    {
+        if (clamped < 0.125 && lastDirectBassPitch_ >= 0)
+        {
+            bassSynth_.noteOff (static_cast<int8_t> (lastDirectBassPitch_));
+            lastDirectBassPitch_ = -1;
+        }
     }
     else if (paramId == kLoopUndoId)
     {
@@ -474,7 +490,11 @@ void InstrumentEngine::handleNoteOn (int pitch, float velocity, int32_t /*sample
     }
 
     heldRoot_ = pitch;
-    ++heldNoteCount_;
+    if (!chordHeld_[pitch])
+    {
+        chordHeld_[pitch] = 1;
+        ++heldNoteCount_;
+    }
 
     const auto chord = harmony_.buildChord (pitch, hp);
     if (!chord.valid) return;
@@ -539,8 +559,10 @@ void InstrumentEngine::handleNoteOff (int pitch, int32_t /*sampleOffset*/) noexc
 
     looper_.recordChordOff (static_cast<int8_t> (pitch), readLooperParams (bpm));
 
-    if (heldNoteCount_ > 0) --heldNoteCount_;
-    if (pitch == heldRoot_ && heldNoteCount_ == 0)
+    const bool wasHeld = (chordHeld_[pitch] != 0);
+    chordHeld_[pitch] = 0;
+    if (wasHeld && heldNoteCount_ > 0) --heldNoteCount_;
+    if (heldNoteCount_ == 0)
     {
         const bool latch = params_[kLatchId] >= 0.5;
         MusicNoteEvent rel[32];
@@ -562,6 +584,7 @@ void InstrumentEngine::panic () noexcept
     bassEngine_.noteOff ();
     heldNoteCount_ = 0;
     heldRoot_ = -1;
+    chordHeld_.fill (0);
     directHeld_.fill (0);
     lastDirectBassPitch_ = -1;
     lastLoopTriggerRoot_ = -1;
@@ -753,6 +776,8 @@ void InstrumentEngine::copyTelemetry (UiTelemetry& out) const noexcept
     }
     // Fallback if heavily contended (never blocks)
     out = publishedTelemetry_;
+    out.chordNoteCount = static_cast<uint8_t> (std::min<int> (out.chordNoteCount, kMaxChordNotes));
+    out.chordName[sizeof (out.chordName) - 1] = '\0';
 }
 
 } // namespace GoldenOrchid

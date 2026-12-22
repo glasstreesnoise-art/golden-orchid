@@ -226,7 +226,7 @@ int ChordLooper::process (double sampleRate, int numSamples, const LooperParams&
         const bool wrapped = (playheadBeats_ >= maxB);
         if (wrapped)
         {
-            playheadBeats_ -= maxB;
+            playheadBeats_ = std::fmod (playheadBeats_, maxB);
             // After recording one full loop cycle, automatically transition to Playing!
             if (mode_ == LooperMode::Recording && count_ > 0)
             {
@@ -301,7 +301,13 @@ void ChordLooper::loadEvents (const LoopChordEvent* data, int count) noexcept
     playingEventIdx_ = -1;
     playingRemainingBeats_ = 0.0;
     playingRoot_ = -1;
-    if (!data || count <= 0) return;
+    waitingForFirstNote_ = false;
+    if (!data || count <= 0)
+    {
+        if (mode_ == LooperMode::Recording || mode_ == LooperMode::Overdubbing)
+            mode_ = LooperMode::Stopped;
+        return;
+    }
 
     const int n = std::min (count, kMaxLoopEvents);
     for (int i = 0; i < n; ++i)
@@ -317,6 +323,8 @@ void ChordLooper::loadEvents (const LoopChordEvent* data, int count) noexcept
         events_[i] = ev;
     }
     count_ = n;
+    if (mode_ == LooperMode::Recording || mode_ == LooperMode::Overdubbing)
+        mode_ = LooperMode::Playing;
 }
 
 } // namespace GoldenOrchid

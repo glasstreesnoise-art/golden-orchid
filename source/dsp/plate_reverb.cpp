@@ -16,7 +16,8 @@ static constexpr int kApLensR[2]   = {281, 443};
 //------------------------------------------------------------------------
 void PlateReverb::prepare (double sampleRate) noexcept
 {
-    srF_ = static_cast<float> ((sampleRate > 8000.0) ? sampleRate : 44100.0);
+    const double safeSr = dsp::safeSampleRate (sampleRate);
+    srF_ = static_cast<float> (safeSr);
     const float scale = srF_ / 44100.0f;
 
     for (int c = 0; c < kNumCombs; ++c)

@@ -64,7 +64,7 @@ const char* BassSynth::presetName (int index) noexcept
 //------------------------------------------------------------------------
 void BassSynth::prepare (double sampleRate) noexcept
 {
-    sampleRate_ = (sampleRate > 8000.0) ? sampleRate : 44100.0;
+    sampleRate_ = dsp::safeSampleRate (sampleRate);
     srF_ = static_cast<float> (sampleRate_);
     levelSm_.setSampleRate (sampleRate_, 10.0f);
     levelSm_.reset (0.62f);

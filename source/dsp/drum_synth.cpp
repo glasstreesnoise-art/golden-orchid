@@ -8,7 +8,7 @@ namespace GoldenOrchid {
 //------------------------------------------------------------------------
 void DrumSynth::prepare (double sampleRate) noexcept
 {
-    srF_ = static_cast<float> ((sampleRate > 8000.0) ? sampleRate : 44100.0);
+    srF_ = static_cast<float> (dsp::safeSampleRate (sampleRate));
     reset ();
 }
 
@@ -162,8 +162,8 @@ void DrumSynth::processBlock (float* outL, float* outR, float* echoSendL, float*
             const float rr = roomR_[rPosR_];
             rLpL_ += dampCoeff * (rl - rLpL_);
             rLpR_ += dampCoeff * (rr - rLpR_);
-            roomL_[rPosL_] = sendRev * 0.6f + rLpR_ * fb;
-            roomR_[rPosR_] = sendRev * 0.6f + rLpL_ * fb;
+            roomL_[rPosL_] = dsp::sanitizeSample (sendRev * 0.6f + rLpR_ * fb);
+            roomR_[rPosR_] = dsp::sanitizeSample (sendRev * 0.6f + rLpL_ * fb);
             if (++rPosL_ >= kRoomLenL) rPosL_ = 0;
             if (++rPosR_ >= kRoomLenR) rPosR_ = 0;
 

@@ -111,6 +111,7 @@ private:
     ChordSnapshot activeChord_ {};
     int heldRoot_ {-1};
     int heldNoteCount_ {0};
+    std::array<uint8_t, 128> chordHeld_ {};
     std::array<uint8_t, 128> directHeld_ {};
     int lastDirectBassPitch_ {-1};
     int lastLoopTriggerRoot_ {-1};

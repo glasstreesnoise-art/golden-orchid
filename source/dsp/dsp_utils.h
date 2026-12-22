@@ -28,6 +28,11 @@ inline float midiToFreq (float midiNote) noexcept
     return 440.0f * std::pow (2.0f, (midiNote - 69.0f) / 12.0f);
 }
 
+inline double safeSampleRate (double sr) noexcept
+{
+    return (std::isfinite (sr) && sr > 8000.0 && sr <= 768000.0) ? sr : 44100.0;
+}
+
 inline float sanitizeSample (float x) noexcept
 {
     if (!std::isfinite (x)) return 0.0f;
@@ -109,14 +114,16 @@ struct OnePoleSmoother
     void setSampleRate (double sr, float timeMs = 8.0f) noexcept
     {
         const double tau = (std::max) (0.0005, static_cast<double> (timeMs) * 0.001);
-        coeff = static_cast<float> (1.0 - std::exp (-1.0 / (tau * (std::max) (8000.0, sr))));
+        coeff = static_cast<float> (1.0 - std::exp (-1.0 / (tau * safeSampleRate (sr))));
     }
 
-    void reset (float v) noexcept { value = v; }
+    void reset (float v) noexcept { value = std::isfinite (v) ? v : 0.0f; }
 
     float process (float target) noexcept
     {
+        if (!std::isfinite (target)) return value;
         value += coeff * (target - value);
+        if (!std::isfinite (value)) value = 0.0f;
         return value;
     }
 };
@@ -181,7 +188,7 @@ struct ZdfSvf
 
     void setCoeffs (float cutoffHz, float q, float sampleRate) noexcept
     {
-        const float sr = (sampleRate > 8000.0f) ? sampleRate : 44100.0f;
+        const float sr = static_cast<float> (safeSampleRate (sampleRate));
         const float fc = clampf (cutoffHz, 20.0f, sr * 0.45f);
         g = std::tan (kPiF * fc / sr);
         k = 1.0f / clampf (q, 0.5f, 12.0f);
@@ -234,14 +241,15 @@ struct OnePoleLP
 
     void setCutoff (float cutoffHz, float sampleRate) noexcept
     {
-        const float fc = clampf (cutoffHz, 40.0f, sampleRate * 0.45f);
-        const float x = std::exp (-kTwoPiF * fc / sampleRate);
+        const float sr = static_cast<float> (safeSampleRate (sampleRate));
+        const float fc = clampf (cutoffHz, 40.0f, sr * 0.45f);
+        const float x = std::exp (-kTwoPiF * fc / sr);
         a = 1.0f - x;
     }
 
     float process (float x) noexcept
     {
-        z += a * (x - z);
+        z = sanitizeSample (z + a * (sanitizeSample (x) - z));
         return z;
     }
 };
@@ -256,14 +264,16 @@ struct OnePoleHP
 
     void setCutoff (float cutoffHz, float sampleRate) noexcept
     {
-        const float fc = clampf (cutoffHz, 15.0f, sampleRate * 0.35f);
-        r = std::exp (-kTwoPiF * fc / sampleRate);
+        const float sr = static_cast<float> (safeSampleRate (sampleRate));
+        const float fc = clampf (cutoffHz, 15.0f, sr * 0.35f);
+        r = std::exp (-kTwoPiF * fc / sr);
     }
 
     float process (float x) noexcept
     {
-        const float y = x - xPrev + r * yPrev;
-        xPrev = x;
+        const float sx = sanitizeSample (x);
+        const float y = sanitizeSample (sx - xPrev + r * yPrev);
+        xPrev = sx;
         yPrev = y;
         return y;
     }
