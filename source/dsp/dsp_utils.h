@@ -13,11 +13,13 @@ constexpr float kTwoPiF = 6.28318530717958647692f;
 
 inline float clampf (float v, float lo, float hi) noexcept
 {
+    if (!std::isfinite (v)) return lo;
     return (v < lo) ? lo : (v > hi ? hi : v);
 }
 
 inline double clampd (double v, double lo, double hi) noexcept
 {
+    if (!std::isfinite (v)) return lo;
     return (v < lo) ? lo : (v > hi ? hi : v);
 }
 
@@ -37,14 +39,29 @@ inline float sanitizeSample (float x) noexcept
 // Fast smooth magnetic tape soft saturation (asymmetric bias adds warm 2nd harmonics).
 inline float tapeSaturate (float x, float drive) noexcept
 {
-    const float g = 1.0f + drive * 4.5f;
-    const float bias = drive * 0.08f;
+    const float d = clampf (drive, 0.0f, 2.0f);
+    const float g = 1.0f + d * 4.5f;
+    const float bias = d * 0.08f;
     const float y = std::tanh (x * g + bias) - std::tanh (bias);
-    return y / (1.0f + drive * 0.35f);
+    return y / (1.0f + d * 0.35f);
+}
+
+// Unity-gain small-signal magnetic saturation for feedback loops (e.g. TapeEcho):
+// preserves warm asymmetric 2nd-harmonic coloration & soft limiting without amplifying
+// the noise floor / hiss into runaway self-oscillation at moderate feedback settings.
+inline float tapeFeedbackSaturate (float x, float drive) noexcept
+{
+    const float d = clampf (drive, 0.0f, 1.6f);
+    const float g = 1.0f + d * 1.4f;
+    const float bias = d * 0.06f;
+    const float tb = std::tanh (bias);
+    const float slope = (std::max) (0.5f, g * (1.0f - tb * tb));
+    return (std::tanh (x * g + bias) - tb) / slope;
 }
 
 inline float softLimit (float x) noexcept
 {
+    if (!std::isfinite (x)) return 0.0f;
     const float ax = std::fabs (x);
     if (ax <= 0.85f) return x;
     return std::copysign (0.85f + 0.15f * std::tanh ((ax - 0.85f) / 0.15f), x);

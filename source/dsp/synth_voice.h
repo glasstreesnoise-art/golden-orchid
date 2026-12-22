@@ -71,7 +71,7 @@ public:
     int activeVoiceCount () const noexcept;
 
 private:
-    static constexpr int kChorusDelayLen = 4096;
+    static constexpr int kChorusDelayLen = 8192;
 
     float renderVoice (SynthVoice& v, const SynthParams& params) noexcept;
     float renderVA (SynthVoice& v, const SynthParams& params, float envA, float envM) noexcept;

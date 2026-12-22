@@ -433,8 +433,9 @@ void PolySynthEngine::processBlock (float* outL, float* outR, int numSamples,
             const float dR = baseDelay + std::cos (chorusLfoPhase_) * modAmp;
 
             auto readDelay = [&] (const std::array<float, kChorusDelayLen>& buf, float d) -> float {
-                float readPos = static_cast<float> (chorusWrite_) - d;
-                while (readPos < 0.0f) readPos += static_cast<float> (kChorusDelayLen);
+                const float safeD = dsp::clampf (d, 2.0f, static_cast<float> (kChorusDelayLen - 4));
+                float readPos = static_cast<float> (chorusWrite_) - safeD;
+                if (readPos < 0.0f) readPos += static_cast<float> (kChorusDelayLen);
                 const int i1 = static_cast<int> (readPos) & (kChorusDelayLen - 1);
                 const int i0 = (i1 - 1) & (kChorusDelayLen - 1);
                 const int i2 = (i1 + 1) & (kChorusDelayLen - 1);

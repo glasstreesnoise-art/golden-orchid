@@ -119,8 +119,10 @@ private:
     bool prevClear_ {false};
     bool prevPanic_ {false};
 
-    // Telemetry state
+    // Telemetry state (written on audio thread, published via lock-free seqlock)
     UiTelemetry telemetry_ {};
+    UiTelemetry publishedTelemetry_ {};
+    mutable std::atomic<uint32_t> telemetrySeq_ {0};
     dsp::OnePoleSmoother gainSm_ {};
 };
 

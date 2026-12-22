@@ -1,6 +1,7 @@
 #include "bass_engine.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace GoldenOrchid {
 
@@ -140,12 +141,13 @@ int BassEngine::process (double sampleRate, int numSamples, bool /*hostPlaying*/
         stepPhase_ = 0.0;
     }
 
+    const float safeSwing = std::isfinite (params.swing) ? std::clamp (params.swing, 0.0f, 1.0f) : 0.0f;
     for (int i = 0; i < numSamples; ++i)
     {
         // Apply subtle swing to odd 16th boundaries
         const double swingMul = (currentStep_ & 1)
-                                    ? (1.0 / (1.0 - params.swing * 0.32))
-                                    : (1.0 / (1.0 + params.swing * 0.32));
+                                    ? (1.0 / (1.0 - safeSwing * 0.32))
+                                    : (1.0 / (1.0 + safeSwing * 0.32));
         stepPhase_ += inc * swingMul;
         if (stepPhase_ >= 1.0)
         {

@@ -1,6 +1,7 @@
 #include "drum_sequencer.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace GoldenOrchid {
 
@@ -134,11 +135,12 @@ int DrumSequencer::process (double sampleRate, int numSamples, bool enabled, int
             push (kDrumShaker, ((st & 1) ? 0.45f : 0.65f));
     };
 
+    const float safeSwing = std::isfinite (swing) ? std::clamp (swing, 0.0f, 1.0f) : 0.0f;
     for (int i = 0; i < numSamples; ++i)
     {
         const double swingMul = (step_ & 1)
-                                    ? (1.0 / (1.0 - swing * 0.34))
-                                    : (1.0 / (1.0 + swing * 0.34));
+                                    ? (1.0 / (1.0 - safeSwing * 0.34))
+                                    : (1.0 / (1.0 + safeSwing * 0.34));
         stepPhase_ += inc * swingMul;
         if (stepPhase_ >= 1.0)
         {

@@ -73,11 +73,13 @@ double ChordLooper::loopBeats (const LooperParams& params) const noexcept
 //------------------------------------------------------------------------
 double ChordLooper::quantizeBeat (double beat, int quantizeMode, double maxBeats) const noexcept
 {
-    if (quantizeMode == 0 || maxBeats <= 0.0) return beat;
+    if (!std::isfinite (maxBeats) || maxBeats <= 0.0) return 0.0;
+    const double safeBeat = std::isfinite (beat) ? std::max (0.0, beat) : 0.0;
+    if (quantizeMode == 0) return std::fmod (safeBeat, maxBeats);
     const double grid = (quantizeMode == 1) ? 0.5 : 0.25; // 1/8 or 1/16 note
-    double q = std::round (beat / grid) * grid;
-    while (q >= maxBeats) q -= maxBeats;
-    if (q < 0.0) q = 0.0;
+    double q = std::round (safeBeat / grid) * grid;
+    q = std::fmod (q, maxBeats);
+    if (q < 0.0) q += maxBeats;
     return q;
 }
 
@@ -294,12 +296,25 @@ void ChordLooper::loadEvents (const LoopChordEvent* data, int count) noexcept
     undoStack_ = {};
     undoDepth_ = 0;
     count_ = 0;
+    openRecIndex_ = -1;
+    openRecRoot_ = -1;
+    playingEventIdx_ = -1;
+    playingRemainingBeats_ = 0.0;
+    playingRoot_ = -1;
     if (!data || count <= 0) return;
 
     const int n = std::min (count, kMaxLoopEvents);
     for (int i = 0; i < n; ++i)
     {
-        events_[i] = data[i];
+        LoopChordEvent ev = data[i];
+        ev.beatOffset    = std::isfinite (ev.beatOffset) ? std::clamp (ev.beatOffset, 0.0, 32.0) : 0.0;
+        ev.durationBeats = std::isfinite (ev.durationBeats) ? std::clamp (ev.durationBeats, 0.15, 32.0) : 1.0;
+        ev.rootMidi      = static_cast<int8_t> (std::clamp<int> (ev.rootMidi, 0, 127));
+        ev.velocity      = std::isfinite (ev.velocity) ? std::clamp (ev.velocity, 0.05f, 1.0f) : 0.8f;
+        ev.chordQuality  = static_cast<uint8_t> (std::clamp<int> (ev.chordQuality, 0, 6));
+        ev.extMask       = static_cast<uint8_t> (ev.extMask & 0x0Fu);
+        ev.active        = ev.active ? 1u : 0u;
+        events_[i] = ev;
     }
     count_ = n;
 }

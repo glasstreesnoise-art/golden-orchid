@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 #ifndef GOLDEN_ORCHID_NO_VST3
@@ -242,7 +243,7 @@ inline constexpr std::array<ParamSpec, 80> kParamSpecs {{
 inline int32_t normToStep (double norm, int32_t stepCount)
 {
     if (stepCount <= 0) return 0;
-    if (norm <= 0.0) return 0;
+    if (!std::isfinite (norm) || norm <= 0.0) return 0;
     if (norm >= 1.0) return stepCount;
     return static_cast<int32_t> (norm * stepCount + 0.5);
 }

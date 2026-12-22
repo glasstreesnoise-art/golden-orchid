@@ -24,7 +24,9 @@ InstrumentEngine::InstrumentEngine ()
 //------------------------------------------------------------------------
 void InstrumentEngine::prepare (double sampleRate, int /*maxBlockSize*/) noexcept
 {
-    sampleRate_ = (sampleRate > 8000.0) ? sampleRate : 44100.0;
+    sampleRate_ = (std::isfinite (sampleRate) && sampleRate > 8000.0 && sampleRate <= 768000.0)
+                      ? sampleRate
+                      : 44100.0;
     synth_.prepare (sampleRate_);
     bassSynth_.prepare (sampleRate_);
     drumSynth_.prepare (sampleRate_);
@@ -50,16 +52,23 @@ void InstrumentEngine::reset () noexcept
     heldNoteCount_ = 0;
     directHeld_.fill (0);
     lastDirectBassPitch_ = -1;
+    lastLoopTriggerRoot_ = -1;
     activeChord_ = ChordSnapshot {};
     telemetry_.peakL = 0.0f;
     telemetry_.peakR = 0.0f;
     telemetry_.echoActivity = 0.0f;
+    telemetry_.activeVoices = 0;
+    const uint32_t seq = telemetrySeq_.load (std::memory_order_relaxed);
+    telemetrySeq_.store (seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence (std::memory_order_release);
+    publishedTelemetry_ = telemetry_;
+    telemetrySeq_.store (seq + 2u, std::memory_order_release);
 }
 
 //------------------------------------------------------------------------
 void InstrumentEngine::setHostTempoContext (double hostBpm) noexcept
 {
-    if (hostBpm >= 40.0 && hostBpm <= 240.0)
+    if (std::isfinite (hostBpm) && hostBpm >= 40.0 && hostBpm <= 240.0)
     {
         hostBpm_ = hostBpm;
     }
@@ -84,6 +93,7 @@ void InstrumentEngine::setPresetIndexSilently (int index) noexcept
 void InstrumentEngine::setParameter (uint32_t paramId, double normValue) noexcept
 {
     if (paramId >= kMaxParamId) return;
+    if (!std::isfinite (normValue)) return;
     const double clamped = std::clamp (normValue, 0.0, 1.0);
     const double prev = params_[paramId];
     params_[paramId] = clamped;
@@ -427,6 +437,7 @@ void InstrumentEngine::updateDirectChordSnapshot (int lastPitch) noexcept
 void InstrumentEngine::handleNoteOn (int pitch, float velocity, int32_t /*sampleOffset*/) noexcept
 {
     if (pitch < 0 || pitch > 127) return;
+    if (!std::isfinite (velocity)) return;
     const float vel = applyVelocityCurve (velocity);
     const auto hp = readHarmonyParams ();
     const double bpm = effectiveBpm ();
@@ -700,6 +711,7 @@ void InstrumentEngine::processBlock (float* outL, float* outR, int numSamples,
     telemetry_.chordNoteCount = activeChord_.noteCount;
     telemetry_.chordNotes = activeChord_.notes;
     std::memcpy (telemetry_.chordName, activeChord_.name, sizeof (telemetry_.chordName));
+    telemetry_.chordName[sizeof (telemetry_.chordName) - 1] = '\0';
     telemetry_.activeDrumStep = drumSeq_.currentStep ();
     telemetry_.drumRunning = drumOn ? 1 : 0;
     telemetry_.loopState = static_cast<uint8_t> (looper_.mode ());
@@ -714,12 +726,33 @@ void InstrumentEngine::processBlock (float* outL, float* outR, int numSamples,
     if (params_[kExtMaj7Id] >= 0.5) extMask |= 4u;
     if (params_[kExt9Id] >= 0.5)    extMask |= 8u;
     telemetry_.chordMatrixExtMask = extMask;
+
+    // Publish telemetry snapshot atomically (lock-free seqlock)
+    const uint32_t seq = telemetrySeq_.load (std::memory_order_relaxed);
+    telemetrySeq_.store (seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence (std::memory_order_release);
+    publishedTelemetry_ = telemetry_;
+    telemetrySeq_.store (seq + 2u, std::memory_order_release);
 }
 
 //------------------------------------------------------------------------
 void InstrumentEngine::copyTelemetry (UiTelemetry& out) const noexcept
 {
-    out = telemetry_;
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        const uint32_t s1 = telemetrySeq_.load (std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) continue;
+        const UiTelemetry snap = publishedTelemetry_;
+        std::atomic_thread_fence (std::memory_order_acquire);
+        const uint32_t s2 = telemetrySeq_.load (std::memory_order_acquire);
+        if (s1 == s2)
+        {
+            out = snap;
+            return;
+        }
+    }
+    // Fallback if heavily contended (never blocks)
+    out = publishedTelemetry_;
 }
 
 } // namespace GoldenOrchid

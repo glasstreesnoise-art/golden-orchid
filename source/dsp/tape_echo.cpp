@@ -50,7 +50,9 @@ const char* TapeEcho::headComboName (int idx) noexcept
 //------------------------------------------------------------------------
 void TapeEcho::prepare (double sampleRate) noexcept
 {
-    sampleRate_ = (sampleRate > 8000.0) ? sampleRate : 44100.0;
+    sampleRate_ = (std::isfinite (sampleRate) && sampleRate > 8000.0 && sampleRate <= 768000.0)
+                      ? sampleRate
+                      : 44100.0;
     srF_ = static_cast<float> (sampleRate_);
 
     // Allocate power-of-2 delay buffer >= 2.6 seconds (max 96k/192k safe)
@@ -209,11 +211,15 @@ void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, co
         float h3L = (hc.h3Gain > 0.0f) ? readHermite (bufL_, d3L) * hc.h3Gain : 0.0f;
         float h3R = (hc.h3Gain > 0.0f) ? readHermite (bufR_, d3R) * hc.h3Gain : 0.0f;
 
-        // Pan multi-heads gently across the stereo image
-        float wetL = h1L * (1.0f - spread * 0.25f) + h2R * (spread * 0.45f) + h2L * (1.0f - spread * 0.45f) + h3L;
-        float wetR = h1R * (1.0f - spread * 0.15f) + h1L * (spread * 0.30f) + h2R * (1.0f - spread * 0.20f) + h3R;
+        // Pan multi-heads gently across the stereo image (normalized <= 1.0 so multi-head combos never runaway)
+        const float headSum = hc.h1Gain + hc.h2Gain + hc.h3Gain;
+        const float headNorm = (headSum > 1.0f) ? (1.0f / headSum) : 1.0f;
+        const float h1Lpan = h1L * (1.0f - spread * 0.25f);
+        const float h1Rpan = h1R * (1.0f - spread * 0.25f) + h1L * (spread * 0.25f);
+        const float wetL = (h1Lpan + h2R * (spread * 0.40f) + h2L * (1.0f - spread * 0.40f) + h3L) * headNorm;
+        const float wetR = (h1Rpan + h2R * (1.0f - spread * 0.20f) + h2L * (spread * 0.20f) + h3R) * headNorm;
 
-        // Feedback signal undergoes progressive tape degradation + magnetic saturation + hiss
+        // Feedback signal undergoes progressive tape degradation + unity-gain magnetic saturation + hiss
         float fbL = lpL_.process (hpL_.process (wetL * (1.0f - modeCross) + wetR * modeCross));
         float fbR = lpR_.process (hpR_.process (wetR * (1.0f - modeCross) + wetL * modeCross));
 
@@ -224,9 +230,12 @@ void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, co
             fbR -= hiss * 0.85f;
         }
 
-        // Gentle magnetic tape saturation + safety soft limiter (prevents blowup at dub self-osc!)
-        const float recordL = dsp::softLimit (dsp::tapeSaturate (inL * 0.78f + fbL * fb, satDrive));
-        const float recordR = dsp::softLimit (dsp::tapeSaturate (inR * 0.78f + fbR * fb, satDrive));
+        // Unity small-signal tape saturation keeps feedback strictly controlled (no idle acople)
+        // while preserving warm 2nd-harmonic saturation & bounded Dub Drift self-oscillation.
+        const float fbSatL = dsp::tapeFeedbackSaturate (fbL, satDrive);
+        const float fbSatR = dsp::tapeFeedbackSaturate (fbR, satDrive);
+        const float recordL = dsp::softLimit (inL * 0.78f + fbSatL * fb);
+        const float recordR = dsp::softLimit (inR * 0.78f + fbSatR * fb);
 
         bufL_[writePos_] = dsp::sanitizeSample (recordL);
         bufR_[writePos_] = dsp::sanitizeSample (recordR);

@@ -360,11 +360,12 @@ int PerformanceEngine::process (double sampleRate, int numSamples, const PerfPar
         const double bpm = std::clamp (params.bpm, 40.0, 240.0);
         const double inc = ((bpm / 60.0) * 4.0) / sr; // 16th-note grid
 
+        const float safeSwing = std::isfinite (params.swing) ? std::clamp (params.swing, 0.0f, 1.0f) : 0.0f;
         for (int i = 0; i < numSamples; ++i)
         {
             const double swingMul = (stepIndex_ & 1)
-                                        ? (1.0 / (1.0 - params.swing * 0.30))
-                                        : (1.0 / (1.0 + params.swing * 0.30));
+                                        ? (1.0 / (1.0 - safeSwing * 0.30))
+                                        : (1.0 / (1.0 + safeSwing * 0.30));
             stepPhase_ += inc * swingMul;
 
             if (stepPhase_ >= 1.0)
