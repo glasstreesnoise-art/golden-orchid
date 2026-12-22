@@ -31,6 +31,7 @@ public:
     Steinberg::tresult PLUGIN_API isPlatformTypeSupported (Steinberg::FIDString type) override;
     Steinberg::tresult PLUGIN_API attached (void* parent, Steinberg::FIDString type) override;
     Steinberg::tresult PLUGIN_API removed () override;
+    Steinberg::tresult PLUGIN_API onSize (Steinberg::ViewRect* newSize) override;
     Steinberg::tresult PLUGIN_API getSize (Steinberg::ViewRect* size) override;
     Steinberg::tresult PLUGIN_API canResize () override;
     Steinberg::tresult PLUGIN_API checkSizeConstraint (Steinberg::ViewRect* newRect) override;
@@ -71,9 +72,10 @@ private:
     LRESULT handleMessage (UINT msg, WPARAM wp, LPARAM lp);
 
     bool initGraphics ();
-    void releaseGraphics ();
+    void releaseGraphics () noexcept;
     void rebuildControls ();
-    void paint ();
+    void paint (HDC targetDc);
+    void releasePressedKey () noexcept;
 
     // Drawing helpers
     void setColor (UINT32 rgb, float alpha = 1.0f);
@@ -95,9 +97,17 @@ private:
 
     Controller* controller_ {nullptr};
     HWND hwnd_ {nullptr};
+    HMODULE moduleHandle_ {nullptr};
+
+    // Offscreen 32-bit DIB backbuffer + software Direct2D DC render target
+    // Immune to DXGI swap-chain black windows in FL Studio 21, nested HWNDs, RDP, and multi-GPU laptops.
+    HDC memDc_ {nullptr};
+    HBITMAP dib_ {nullptr};
+    HGDIOBJ oldBmp_ {nullptr};
+    bool recreatingTarget_ {false};
 
     ID2D1Factory* d2dFactory_ {nullptr};
-    ID2D1HwndRenderTarget* rt_ {nullptr};
+    ID2D1DCRenderTarget* rt_ {nullptr};
     ID2D1SolidColorBrush* brush_ {nullptr};
     IDWriteFactory* dwFactory_ {nullptr};
     IDWriteTextFormat* fmtTitle_ {nullptr};

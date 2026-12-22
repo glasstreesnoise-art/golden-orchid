@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 namespace GoldenOrchid {
@@ -38,8 +39,29 @@ constexpr UINT32 kColTextMuted    = 0x9B9486;
 constexpr UINT32 kColBtnBg        = 0x23272F;
 constexpr UINT32 kColBtnActive    = 0xC69A4B;
 
-constexpr const wchar_t* kWndClassName = L"GoldenOrchidVST3ViewClass";
 constexpr float kTwoPiF = 6.283185307f;
+
+HMODULE getPluginModule () noexcept
+{
+    HMODULE hm = nullptr;
+    GetModuleHandleExW (
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR> (&getPluginModule),
+        &hm);
+    return hm;
+}
+
+std::wstring buildWindowClassName (HMODULE hm)
+{
+    wchar_t buf[96] {};
+    std::swprintf (buf, sizeof (buf) / sizeof (buf[0]), L"GoldenOrchidVST3View_%p", static_cast<void*> (hm));
+    return std::wstring (buf);
+}
+
+double safeParamNorm (double v) noexcept
+{
+    return std::isfinite (v) ? std::clamp (v, 0.0, 1.0) : 0.0;
+}
 
 std::wstring utf8ToWide (const char* s)
 {
@@ -199,7 +221,12 @@ GoldenOrchidView::GoldenOrchidView (Controller* controller)
 //------------------------------------------------------------------------
 GoldenOrchidView::~GoldenOrchidView ()
 {
-    if (controller_) controller_->unregisterView (this);
+    removed ();
+    if (controller_)
+    {
+        controller_->unregisterView (this);
+        controller_ = nullptr;
+    }
     releaseGraphics ();
 }
 
@@ -212,6 +239,17 @@ void GoldenOrchidView::detachController () noexcept
     if (hwnd_ && IsWindow (hwnd_))
     {
         KillTimer (hwnd_, kTimerId);
+    }
+}
+
+//------------------------------------------------------------------------
+void GoldenOrchidView::releasePressedKey () noexcept
+{
+    if (pressedKey_ >= 0)
+    {
+        const int key = pressedKey_;
+        pressedKey_ = -1;
+        if (controller_) controller_->sendGuiNote (key, false);
     }
 }
 
@@ -231,6 +269,22 @@ Steinberg::tresult PLUGIN_API GoldenOrchidView::getSize (Steinberg::ViewRect* si
     size->top = 0;
     size->right = kWidth;
     size->bottom = kHeight;
+    return Steinberg::kResultOk;
+}
+
+//------------------------------------------------------------------------
+Steinberg::tresult PLUGIN_API GoldenOrchidView::onSize (Steinberg::ViewRect* newSize)
+{
+    if (!newSize) return Steinberg::kResultFalse;
+    Steinberg::ViewRect fixed (newSize->left, newSize->top, newSize->left + kWidth, newSize->top + kHeight);
+    setRect (fixed);
+    if (hwnd_ && IsWindow (hwnd_))
+    {
+        const int w = std::max (1, static_cast<int> (newSize->right - newSize->left));
+        const int h = std::max (1, static_cast<int> (newSize->bottom - newSize->top));
+        SetWindowPos (hwnd_, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect (hwnd_, nullptr, FALSE);
+    }
     return Steinberg::kResultOk;
 }
 
@@ -255,35 +309,57 @@ Steinberg::tresult PLUGIN_API GoldenOrchidView::attached (void* parent, Steinber
     if (!parent || isPlatformTypeSupported (type) != Steinberg::kResultTrue)
         return Steinberg::kResultFalse;
 
-    HINSTANCE hInst = GetModuleHandleW (nullptr);
+    // Clean up any previous attachment defensively before re-attaching (reopen stability)
+    if (hwnd_) removed ();
+
+    HWND parentHwnd = static_cast<HWND> (parent);
+    if (!IsWindow (parentHwnd)) return Steinberg::kResultFalse;
+
+    moduleHandle_ = getPluginModule ();
+    if (!moduleHandle_) moduleHandle_ = GetModuleHandleW (nullptr);
+    const std::wstring clsName = buildWindowClassName (moduleHandle_);
+
     WNDCLASSEXW wc {};
     wc.cbSize = sizeof (WNDCLASSEXW);
-    if (!GetClassInfoExW (hInst, kWndClassName, &wc))
+    if (!GetClassInfoExW (moduleHandle_, clsName.c_str (), &wc))
     {
         wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = wndProc;
-        wc.hInstance = hInst;
+        wc.hInstance = moduleHandle_;
         wc.hCursor = LoadCursorW (nullptr, IDC_ARROW);
-        wc.lpszClassName = kWndClassName;
-        RegisterClassExW (&wc);
+        wc.hbrBackground = nullptr;
+        wc.lpszClassName = clsName.c_str ();
+        if (!RegisterClassExW (&wc) && GetLastError () != ERROR_CLASS_ALREADY_EXISTS)
+            return Steinberg::kResultFalse;
     }
 
+    // Create hidden first so WS_VISIBLE never triggers WM_PAINT before graphics/controls are ready
     hwnd_ = CreateWindowExW (
-        0, kWndClassName, L"Golden Orchid",
-        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        0, clsName.c_str (), L"Golden Orchid",
+        WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         0, 0, kWidth, kHeight,
-        static_cast<HWND> (parent), nullptr, hInst, this);
+        parentHwnd, nullptr, moduleHandle_, this);
 
     if (!hwnd_) return Steinberg::kResultFalse;
 
     if (!initGraphics ())
     {
+        SetWindowLongPtrW (hwnd_, GWLP_USERDATA, 0);
         DestroyWindow (hwnd_);
         hwnd_ = nullptr;
         return Steinberg::kResultFalse;
     }
 
     rebuildControls ();
+    CPluginView::attached (parent, type);
+
+    // Pre-render first valid frame into DIB backbuffer before showing the child HWND (prevents black flash)
+    if (memDc_) paint (nullptr);
+    if (controller_) controller_->requestTelemetryFromProcessor ();
+
+    ShowWindow (hwnd_, SW_SHOWNOACTIVATE);
+    InvalidateRect (hwnd_, nullptr, FALSE);
+    UpdateWindow (hwnd_);
     SetTimer (hwnd_, kTimerId, 33, nullptr); // ~30 FPS smooth UI telemetry & tape reels
     return Steinberg::kResultOk;
 }
@@ -292,61 +368,124 @@ Steinberg::tresult PLUGIN_API GoldenOrchidView::attached (void* parent, Steinber
 Steinberg::tresult PLUGIN_API GoldenOrchidView::removed ()
 {
     dragIdx_ = -1;
-    pressedKey_ = -1;
-    if (hwnd_)
+    HWND oldHwnd = hwnd_;
+    hwnd_ = nullptr;
+
+    if (oldHwnd && IsWindow (oldHwnd))
     {
-        KillTimer (hwnd_, kTimerId);
-        releaseGraphics ();
-        DestroyWindow (hwnd_);
-        hwnd_ = nullptr;
+        KillTimer (oldHwnd, kTimerId);
+        if (GetCapture () == oldHwnd) ReleaseCapture ();
+        releasePressedKey ();
+        SetWindowLongPtrW (oldHwnd, GWLP_USERDATA, 0);
+        DestroyWindow (oldHwnd);
     }
-    return Steinberg::kResultOk;
+    else
+    {
+        releasePressedKey ();
+    }
+
+    releaseGraphics ();
+    return CPluginView::removed ();
 }
 
 //------------------------------------------------------------------------
 bool GoldenOrchidView::initGraphics ()
 {
+    releaseGraphics ();
     if (!hwnd_) return false;
-    if (FAILED (D2D1CreateFactory (D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2dFactory_)))
-        return false;
 
-    D2D1_SIZE_U sz = D2D1::SizeU (kWidth, kHeight);
-    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties ();
-    // Force 1:1 DIP-to-pixel mapping so 125%/150%/200% Windows scaling never clips the editor
-    rtProps.dpiX = 96.0f;
-    rtProps.dpiY = 96.0f;
-    D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties (hwnd_, sz);
-    if (FAILED (d2dFactory_->CreateHwndRenderTarget (rtProps, hwndProps, &rt_)))
+    // Create offscreen 32-bit top-down DIB section + memory DC
+    HDC screenDc = GetDC (hwnd_);
+    memDc_ = CreateCompatibleDC (screenDc);
+    if (screenDc) ReleaseDC (hwnd_, screenDc);
+    if (!memDc_)
+    {
+        releaseGraphics ();
         return false;
+    }
 
-    if (FAILED (rt_->CreateSolidColorBrush (D2D1::ColorF (kColGoldBright), &brush_)))
+    BITMAPINFO bmi {};
+    bmi.bmiHeader.biSize = sizeof (BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kWidth;
+    bmi.bmiHeader.biHeight = -kHeight; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    dib_ = CreateDIBSection (memDc_, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib_ || !bits)
+    {
+        releaseGraphics ();
         return false;
+    }
+    oldBmp_ = SelectObject (memDc_, dib_);
+
+    if (FAILED (D2D1CreateFactory (D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2dFactory_)) || !d2dFactory_)
+    {
+        releaseGraphics ();
+        return false;
+    }
+
+    // Software DCRenderTarget avoids DXGI swap-chain black windows inside FL Studio 21 / nested HWNDs / RDP.
+    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties (
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat (DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f,
+        D2D1_RENDER_TARGET_USAGE_NONE,
+        D2D1_FEATURE_LEVEL_DEFAULT);
+
+    if (FAILED (d2dFactory_->CreateDCRenderTarget (&rtProps, &rt_)) || !rt_)
+    {
+        releaseGraphics ();
+        return false;
+    }
+
+    RECT rc {0, 0, kWidth, kHeight};
+    if (FAILED (rt_->BindDC (memDc_, &rc)))
+    {
+        releaseGraphics ();
+        return false;
+    }
+
+    if (FAILED (rt_->CreateSolidColorBrush (D2D1::ColorF (kColGoldBright), &brush_)) || !brush_)
+    {
+        releaseGraphics ();
+        return false;
+    }
 
     if (FAILED (DWriteCreateFactory (DWRITE_FACTORY_TYPE_SHARED, __uuidof (IDWriteFactory),
-                                     reinterpret_cast<IUnknown**> (&dwFactory_))))
+                                     reinterpret_cast<IUnknown**> (&dwFactory_))) || !dwFactory_)
+    {
+        releaseGraphics ();
         return false;
+    }
 
-    auto mkFmt = [&] (const wchar_t* face, float szPt, DWRITE_FONT_WEIGHT wt, IDWriteTextFormat** out) {
+    auto mkFmt = [&] (const wchar_t* face, float szPt, DWRITE_FONT_WEIGHT wt, IDWriteTextFormat** out) -> bool {
         if (FAILED (dwFactory_->CreateTextFormat (face, nullptr, wt, DWRITE_FONT_STYLE_NORMAL,
-                                                 DWRITE_FONT_STRETCH_NORMAL, szPt, L"en-US", out)))
+                                                 DWRITE_FONT_STRETCH_NORMAL, szPt, L"en-US", out)) || !(*out))
             return false;
         (*out)->SetParagraphAlignment (DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         (*out)->SetTextAlignment (DWRITE_TEXT_ALIGNMENT_CENTER);
         return true;
     };
 
-    mkFmt (L"Segoe UI", 22.0f, DWRITE_FONT_WEIGHT_BOLD, &fmtTitle_);
-    mkFmt (L"Consolas", 36.0f, DWRITE_FONT_WEIGHT_BOLD, &fmtChord_);
-    mkFmt (L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &fmtLabel_);
-    mkFmt (L"Segoe UI", 10.0f, DWRITE_FONT_WEIGHT_NORMAL, &fmtSmall_);
-    mkFmt (L"Consolas", 11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &fmtValue_);
-    mkFmt (L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_BOLD, &fmtBtn_);
+    if (!mkFmt (L"Segoe UI", 22.0f, DWRITE_FONT_WEIGHT_BOLD, &fmtTitle_) ||
+        !mkFmt (L"Consolas", 36.0f, DWRITE_FONT_WEIGHT_BOLD, &fmtChord_) ||
+        !mkFmt (L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &fmtLabel_) ||
+        !mkFmt (L"Segoe UI", 10.0f, DWRITE_FONT_WEIGHT_NORMAL, &fmtSmall_) ||
+        !mkFmt (L"Consolas", 11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &fmtValue_) ||
+        !mkFmt (L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_BOLD, &fmtBtn_))
+    {
+        releaseGraphics ();
+        return false;
+    }
 
     return true;
 }
 
 //------------------------------------------------------------------------
-void GoldenOrchidView::releaseGraphics ()
+void GoldenOrchidView::releaseGraphics () noexcept
 {
     safeReleaseT (fmtBtn_);
     safeReleaseT (fmtValue_);
@@ -358,6 +497,22 @@ void GoldenOrchidView::releaseGraphics ()
     safeReleaseT (brush_);
     safeReleaseT (rt_);
     safeReleaseT (d2dFactory_);
+
+    if (memDc_)
+    {
+        if (oldBmp_)
+        {
+            SelectObject (memDc_, oldBmp_);
+            oldBmp_ = nullptr;
+        }
+        DeleteDC (memDc_);
+        memDc_ = nullptr;
+    }
+    if (dib_)
+    {
+        DeleteObject (dib_);
+        dib_ = nullptr;
+    }
 }
 
 //------------------------------------------------------------------------
@@ -575,6 +730,7 @@ void GoldenOrchidView::drawText (const char* text, const D2D1_RECT_F& r, IDWrite
 //------------------------------------------------------------------------
 void GoldenOrchidView::drawKnob (const Control& c, double normVal, bool big)
 {
+    normVal = safeParamNorm (normVal);
     const bool compact = (!big && c.extra == 1);
     const bool echoSync = controller_ && (controller_->getParamNormalized (kEchoSyncId) >= 0.5);
 
@@ -699,11 +855,17 @@ void GoldenOrchidView::drawTapeReel (float cx, float cy, float radius, float ang
 }
 
 //------------------------------------------------------------------------
-void GoldenOrchidView::paint ()
+void GoldenOrchidView::paint (HDC targetDc)
 {
-    if (!rt_ || !controller_) return;
+    if (!rt_ || !brush_ || !memDc_) return;
 
-    controller_->copyTelemetry (telemetry_);
+    if (controller_)
+    {
+        controller_->copyTelemetry (telemetry_);
+    }
+    telemetry_.chordName[sizeof (telemetry_.chordName) - 1] = '\0';
+    const int safeChordNotes = std::clamp<int> (telemetry_.chordNoteCount, 0, kMaxChordNotes);
+
     rt_->BeginDraw ();
     rt_->Clear (D2D1::ColorF (kColWalnutDark));
 
@@ -711,6 +873,18 @@ void GoldenOrchidView::paint ()
     fillRoundRect (D2D1::RectF (8, 8, kWidth - 8, kHeight - 8), 14.0f, kColWalnutMid);
     fillRoundRect (D2D1::RectF (16, 14, kWidth - 16, kHeight - 14), 10.0f, kColPanelBg);
     strokeRoundRect (D2D1::RectF (16, 14, kWidth - 16, kHeight - 14), 10.0f, kColGoldMid, 1.8f);
+
+    if (!controller_)
+    {
+        drawText ("GOLDEN ORCHID", D2D1::RectF (40, 260, kWidth - 40, 340), fmtTitle_, kColGoldBright, 1.0f);
+        drawText ("Session closed", D2D1::RectF (40, 340, kWidth - 40, 380), fmtLabel_, kColTextMuted, 1.0f);
+        const HRESULT hrIdle = rt_->EndDraw ();
+        if (SUCCEEDED (hrIdle) && targetDc)
+        {
+            BitBlt (targetDc, 0, 0, kWidth, kHeight, memDc_, 0, 0, SRCCOPY);
+        }
+        return;
+    }
 
     // Top Header accent bar
     fillRoundRect (D2D1::RectF (22, 18, kWidth - 22, 68), 8.0f, kColPanelRecess);
@@ -729,12 +903,14 @@ void GoldenOrchidView::paint ()
     fillRoundRect (D2D1::RectF (942, 24, 1082, 54), 4.0f, kColOledBg);
     strokeRoundRect (D2D1::RectF (942, 24, 1082, 54), 4.0f, kColGoldDim, 1.0f);
     const float vuW = 128.0f;
-    const float lW = std::clamp (telemetry_.peakL * 1.15f, 0.0f, 1.0f) * vuW;
-    const float rW = std::clamp (telemetry_.peakR * 1.15f, 0.0f, 1.0f) * vuW;
+    const float pkL = std::isfinite (telemetry_.peakL) ? telemetry_.peakL : 0.0f;
+    const float pkR = std::isfinite (telemetry_.peakR) ? telemetry_.peakR : 0.0f;
+    const float lW = std::clamp (pkL * 1.15f, 0.0f, 1.0f) * vuW;
+    const float rW = std::clamp (pkR * 1.15f, 0.0f, 1.0f) * vuW;
     fillRoundRect (D2D1::RectF (948, 30, 948 + vuW, 37), 2.0f, 0x22262C);
     fillRoundRect (D2D1::RectF (948, 41, 948 + vuW, 48), 2.0f, 0x22262C);
-    fillRoundRect (D2D1::RectF (948, 30, 948 + lW, 37), 2.0f, telemetry_.peakL > 0.88f ? kColCoral : kColGoldBright);
-    fillRoundRect (D2D1::RectF (948, 41, 948 + rW, 48), 2.0f, telemetry_.peakR > 0.88f ? kColCoral : kColMint);
+    fillRoundRect (D2D1::RectF (948, 30, 948 + lW, 37), 2.0f, pkL > 0.88f ? kColCoral : kColGoldBright);
+    fillRoundRect (D2D1::RectF (948, 41, 948 + rW, 48), 2.0f, pkR > 0.88f ? kColCoral : kColMint);
 
     // Hero Bay Cards
     fillRoundRect (D2D1::RectF (22, 78, 294, 328), 8.0f, kColPanelRecess);
@@ -752,12 +928,12 @@ void GoldenOrchidView::paint ()
 
     // Voiced note names under main chord readout
     char notesLine[96] = "Play a key or click the mini-keyboard";
-    if (telemetry_.chordNoteCount > 0)
+    if (safeChordNotes > 0)
     {
         int pos = 0;
-        for (int i = 0; i < telemetry_.chordNoteCount && pos < 80; ++i)
+        for (int i = 0; i < safeChordNotes && pos < 80; ++i)
         {
-            const int m = telemetry_.chordNotes[i];
+            const int m = std::clamp<int> (telemetry_.chordNotes[i], 0, 127);
             pos += std::snprintf (notesLine + pos, static_cast<size_t> (sizeof (notesLine) - pos),
                                   "%s%d  ", noteName (m % 12), (m / 12) - 1);
         }
@@ -938,7 +1114,7 @@ void GoldenOrchidView::paint ()
             {
                 const int pc = c.extra % 12;
                 bool isChordTone = false;
-                for (int n = 0; n < telemetry_.chordNoteCount; ++n)
+                for (int n = 0; n < safeChordNotes; ++n)
                 {
                     if ((telemetry_.chordNotes[n] % 12) == pc) { isChordTone = true; break; }
                 }
@@ -972,10 +1148,33 @@ void GoldenOrchidView::paint ()
     }
 
     const HRESULT hr = rt_->EndDraw ();
-    if (hr == D2DERR_RECREATE_TARGET)
+    if (SUCCEEDED (hr))
     {
-        releaseGraphics ();
-        initGraphics ();
+        if (targetDc)
+        {
+            RECT cr {0, 0, kWidth, kHeight};
+            if (hwnd_ && IsWindow (hwnd_)) GetClientRect (hwnd_, &cr);
+            const int cw = std::max (1, static_cast<int> (cr.right - cr.left));
+            const int ch = std::max (1, static_cast<int> (cr.bottom - cr.top));
+            if (cw == kWidth && ch == kHeight)
+            {
+                BitBlt (targetDc, 0, 0, kWidth, kHeight, memDc_, 0, 0, SRCCOPY);
+            }
+            else
+            {
+                SetStretchBltMode (targetDc, HALFTONE);
+                StretchBlt (targetDc, 0, 0, cw, ch, memDc_, 0, 0, kWidth, kHeight, SRCCOPY);
+            }
+        }
+    }
+    else if (hr == D2DERR_RECREATE_TARGET && !recreatingTarget_)
+    {
+        recreatingTarget_ = true;
+        if (initGraphics ())
+        {
+            paint (targetDc);
+        }
+        recreatingTarget_ = false;
     }
 }
 
@@ -1104,14 +1303,13 @@ void GoldenOrchidView::onMouseUp ()
         dragIdx_ = -1;
         needRelease = true;
     }
-    if (pressedKey_ >= 0 && controller_)
+    if (pressedKey_ >= 0)
     {
-        controller_->sendGuiNote (pressedKey_, false);
-        pressedKey_ = -1;
+        releasePressedKey ();
         needRelease = true;
-        InvalidateRect (hwnd_, nullptr, FALSE);
+        if (hwnd_ && IsWindow (hwnd_)) InvalidateRect (hwnd_, nullptr, FALSE);
     }
-    if (needRelease && GetCapture () == hwnd_)
+    if (needRelease && hwnd_ && GetCapture () == hwnd_)
     {
         ReleaseCapture ();
     }
@@ -1127,7 +1325,7 @@ void GoldenOrchidView::onMouseDoubleClick (float x, float y)
     if (c.kind == CtrlKind::Knob || c.kind == CtrlKind::BigDial)
     {
         controller_->setParamFromGui (c.paramId, getDefaultNorm (c.paramId));
-        InvalidateRect (hwnd_, nullptr, FALSE);
+        if (hwnd_ && IsWindow (hwnd_)) InvalidateRect (hwnd_, nullptr, FALSE);
     }
 }
 
@@ -1141,9 +1339,9 @@ void GoldenOrchidView::onMouseWheel (float x, float y, int delta, bool shiftHeld
     if (c.kind == CtrlKind::Knob || c.kind == CtrlKind::BigDial)
     {
         const double step = (delta > 0 ? 1.0 : -1.0) * (shiftHeld ? 0.01 : 0.04);
-        const double next = std::clamp (controller_->getParamNormalized (c.paramId) + step, 0.0, 1.0);
+        const double next = std::clamp (safeParamNorm (controller_->getParamNormalized (c.paramId)) + step, 0.0, 1.0);
         controller_->setParamFromGui (c.paramId, next);
-        InvalidateRect (hwnd_, nullptr, FALSE);
+        if (hwnd_ && IsWindow (hwnd_)) InvalidateRect (hwnd_, nullptr, FALSE);
     }
 }
 
@@ -1174,34 +1372,73 @@ LRESULT GoldenOrchidView::handleMessage (UINT msg, WPARAM wp, LPARAM lp)
         case WM_ERASEBKGND:
             return 1;
 
+        case WM_SIZE:
+            if (hwnd_ && IsWindow (hwnd_)) InvalidateRect (hwnd_, nullptr, FALSE);
+            return 0;
+
         case WM_PAINT:
         {
             PAINTSTRUCT ps;
-            BeginPaint (hwnd_, &ps);
-            paint ();
+            HDC hdc = BeginPaint (hwnd_, &ps);
+            if (hdc) paint (hdc);
             EndPaint (hwnd_, &ps);
             return 0;
         }
 
+        case WM_PRINTCLIENT:
+        {
+            HDC hdc = reinterpret_cast<HDC> (wp);
+            if (hdc) paint (hdc);
+            return 0;
+        }
+
         case WM_TIMER:
-            if (wp == kTimerId)
+            if (wp == kTimerId && hwnd_ && IsWindow (hwnd_) && IsWindowVisible (hwnd_))
             {
-                const float speed = (controller_ && controller_->getParamNormalized (kEchoEnableId) >= 0.5)
-                                        ? 0.06f : 0.008f;
-                reelAngle_ += speed;
-                if (reelAngle_ > kTwoPiF) reelAngle_ -= kTwoPiF;
+                if (controller_)
+                {
+                    controller_->requestTelemetryFromProcessor ();
+                    UiTelemetry latest {};
+                    controller_->copyTelemetry (latest);
+                    controller_->syncLoopStateFromTelemetry (latest.loopState);
+                    const float speed = (controller_->getParamNormalized (kEchoEnableId) >= 0.5)
+                                            ? 0.06f : 0.008f;
+                    reelAngle_ += speed;
+                    if (reelAngle_ > kTwoPiF) reelAngle_ -= kTwoPiF;
+                }
                 InvalidateRect (hwnd_, nullptr, FALSE);
             }
             return 0;
 
         case WM_LBUTTONDOWN:
-            onMouseDown (static_cast<float> (GET_X_LPARAM (lp)), static_cast<float> (GET_Y_LPARAM (lp)));
+        {
+            float mx = static_cast<float> (GET_X_LPARAM (lp));
+            float my = static_cast<float> (GET_Y_LPARAM (lp));
+            RECT cr {0, 0, kWidth, kHeight};
+            if (hwnd_ && IsWindow (hwnd_) && GetClientRect (hwnd_, &cr))
+            {
+                const float cw = static_cast<float> (cr.right - cr.left);
+                const float ch = static_cast<float> (cr.bottom - cr.top);
+                if (cw > 1.0f && ch > 1.0f) { mx *= kWidth / cw; my *= kHeight / ch; }
+            }
+            onMouseDown (mx, my);
             return 0;
+        }
 
         case WM_MOUSEMOVE:
-            onMouseMove (static_cast<float> (GET_X_LPARAM (lp)), static_cast<float> (GET_Y_LPARAM (lp)),
-                         (wp & MK_SHIFT) != 0);
+        {
+            float mx = static_cast<float> (GET_X_LPARAM (lp));
+            float my = static_cast<float> (GET_Y_LPARAM (lp));
+            RECT cr {0, 0, kWidth, kHeight};
+            if (hwnd_ && IsWindow (hwnd_) && GetClientRect (hwnd_, &cr))
+            {
+                const float cw = static_cast<float> (cr.right - cr.left);
+                const float ch = static_cast<float> (cr.bottom - cr.top);
+                if (cw > 1.0f && ch > 1.0f) { mx *= kWidth / cw; my *= kHeight / ch; }
+            }
+            onMouseMove (mx, my, (wp & MK_SHIFT) != 0);
             return 0;
+        }
 
         case WM_LBUTTONUP:
             onMouseUp ();
@@ -1209,26 +1446,59 @@ LRESULT GoldenOrchidView::handleMessage (UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_CAPTURECHANGED:
             dragIdx_ = -1;
-            if (pressedKey_ >= 0 && controller_)
+            if (pressedKey_ >= 0)
             {
-                controller_->sendGuiNote (pressedKey_, false);
-                pressedKey_ = -1;
-                InvalidateRect (hwnd_, nullptr, FALSE);
+                releasePressedKey ();
+                if (hwnd_ && IsWindow (hwnd_)) InvalidateRect (hwnd_, nullptr, FALSE);
             }
             return 0;
 
         case WM_LBUTTONDBLCLK:
-            onMouseDoubleClick (static_cast<float> (GET_X_LPARAM (lp)), static_cast<float> (GET_Y_LPARAM (lp)));
+        {
+            float mx = static_cast<float> (GET_X_LPARAM (lp));
+            float my = static_cast<float> (GET_Y_LPARAM (lp));
+            RECT cr {0, 0, kWidth, kHeight};
+            if (hwnd_ && IsWindow (hwnd_) && GetClientRect (hwnd_, &cr))
+            {
+                const float cw = static_cast<float> (cr.right - cr.left);
+                const float ch = static_cast<float> (cr.bottom - cr.top);
+                if (cw > 1.0f && ch > 1.0f) { mx *= kWidth / cw; my *= kHeight / ch; }
+            }
+            onMouseDoubleClick (mx, my);
             return 0;
+        }
 
         case WM_MOUSEWHEEL:
         {
             POINT pt {GET_X_LPARAM (lp), GET_Y_LPARAM (lp)};
             ScreenToClient (hwnd_, &pt);
-            onMouseWheel (static_cast<float> (pt.x), static_cast<float> (pt.y),
-                          GET_WHEEL_DELTA_WPARAM (wp), (LOWORD (wp) & MK_SHIFT) != 0);
+            float mx = static_cast<float> (pt.x);
+            float my = static_cast<float> (pt.y);
+            RECT cr {0, 0, kWidth, kHeight};
+            if (hwnd_ && IsWindow (hwnd_) && GetClientRect (hwnd_, &cr))
+            {
+                const float cw = static_cast<float> (cr.right - cr.left);
+                const float ch = static_cast<float> (cr.bottom - cr.top);
+                if (cw > 1.0f && ch > 1.0f) { mx *= kWidth / cw; my *= kHeight / ch; }
+            }
+            onMouseWheel (mx, my, GET_WHEEL_DELTA_WPARAM (wp), (GET_KEYSTATE_WPARAM (wp) & MK_SHIFT) != 0);
             return 0;
         }
+
+        case WM_DESTROY:
+            if (hwnd_) KillTimer (hwnd_, kTimerId);
+            dragIdx_ = -1;
+            releasePressedKey ();
+            return 0;
+
+        case WM_NCDESTROY:
+            // Host may destroy parent HWND before calling IPlugView::removed() (e.g. FL Studio 21 teardown).
+            if (hwnd_) SetWindowLongPtrW (hwnd_, GWLP_USERDATA, 0);
+            hwnd_ = nullptr;
+            dragIdx_ = -1;
+            releasePressedKey ();
+            releaseGraphics ();
+            return 0;
 
         default:
             return DefWindowProcW (hwnd_, msg, wp, lp);
