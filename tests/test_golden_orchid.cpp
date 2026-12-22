@@ -1,10 +1,13 @@
 #include "dsp/instrument_engine.h"
 #include "goldenorchidparamids.h"
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <thread>
 #include <vector>
 
 using namespace GoldenOrchid;
@@ -494,6 +497,227 @@ void testIntegrationRegressions ()
     std::printf ("  [OK] Integration & Cubase regression tests verified\n");
 }
 
+void testIdleStartupNoAcople ()
+{
+    constexpr double sr = 48000.0;
+    constexpr int block = 512;
+    std::vector<float> l (block), r (block);
+
+    // Every factory preset with drums off must remain silent (no runaway TapeEcho acople) over 8s idle
+    for (int p = 0; p < getFactoryPresetCount (); ++p)
+    {
+        if (getFactoryPreset (p).drumOn) continue;
+        InstrumentEngine eng;
+        eng.prepare (sr, block);
+        eng.loadFactoryPreset (p);
+        float finalPeak = 0.0f;
+        for (int b = 0; b < 750; ++b)
+        {
+            eng.processBlock (l.data (), r.data (), block, 110.0, false);
+            check (allFinite (l) && allFinite (r), "Idle preset finite");
+            if (b >= 700) finalPeak = std::max (finalPeak, std::max (computePeak (l), computePeak (r)));
+        }
+        check (finalPeak < 0.005f, "Idle preset does not self-oscillate / acople");
+    }
+
+    // All 4 TapeEcho modes x all 11 head combos at moderate feedback must stay bounded/quiet on idle hiss
+    for (int mode = 0; mode < 4; ++mode)
+    {
+        for (int hc = 0; hc < 11; ++hc)
+        {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams ep;
+            ep.enabled = true;
+            ep.mode = static_cast<TapeEchoMode> (mode);
+            ep.headCombo = hc;
+            ep.tempoSync = false;
+            ep.timeNorm = 0.25f;
+            ep.feedback = 0.55f;
+            ep.saturation = 0.70f;
+            ep.wear = 0.50f;
+            ep.hiss = 0.12f;
+            ep.mix = 0.50f;
+            float tailPeak = 0.0f;
+            for (int b = 0; b < 300; ++b)
+            {
+                std::fill (l.begin (), l.end (), 0.0f);
+                std::fill (r.begin (), r.end (), 0.0f);
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+                if (b >= 250) tailPeak = std::max (tailPeak, std::max (computePeak (l), computePeak (r)));
+            }
+            check (allFinite (l) && tailPeak < 0.005f, "TapeEcho mode/head combo silent on idle hiss");
+        }
+    }
+    std::printf ("  [OK] Idle startup acople regression (all drum-off presets & 44 echo mode/head combos)\n");
+}
+
+void testSampleRatesAndBlockSizes ()
+{
+    constexpr double kRates[] = {22050.0, 44100.0, 48000.0, 88200.0, 96000.0, 192000.0, 384000.0};
+    constexpr int kBlocks[] = {1, 16, 32, 64, 127, 128, 256, 512, 1024, 2048, 4096};
+
+    for (double sr : kRates)
+    {
+        InstrumentEngine eng;
+        eng.prepare (sr, 512);
+        eng.setParameter (kSynthEngineId, stepToNorm (0, 3));
+        eng.setParameter (kSynthChorusId, 0.8);
+        eng.setParameter (kEchoEnableId, 1.0);
+        eng.handleNoteOn (60, 0.85f);
+
+        std::vector<float> l (512), r (512);
+        float maxPk = 0.0f;
+        double sqSum = 0.0;
+        for (int b = 0; b < 12; ++b)
+        {
+            eng.processBlock (l.data (), r.data (), 512, 120.0, true);
+            check (allFinite (l) && allFinite (r), "Sample rate matrix output finite");
+            maxPk = std::max (maxPk, std::max (computePeak (l), computePeak (r)));
+            for (float s : l) sqSum += static_cast<double> (s) * s;
+        }
+        check (maxPk <= 1.01f, "Sample rate matrix output bounded");
+        check (std::sqrt (sqSum / (12.0 * 512.0)) > 0.002f, "Sample rate matrix output audible");
+    }
+
+    for (int blk : kBlocks)
+    {
+        InstrumentEngine eng;
+        eng.prepare (48000.0, blk);
+        eng.handleNoteOn (60, 0.85f);
+        std::vector<float> l (static_cast<size_t> (blk)), r (static_cast<size_t> (blk));
+        const int iters = (blk < 64) ? 200 : 12;
+        float maxPk = 0.0f;
+        for (int b = 0; b < iters; ++b)
+        {
+            eng.processBlock (l.data (), r.data (), blk, 120.0, true);
+            check (allFinite (l) && allFinite (r), "Block size matrix output finite");
+            maxPk = std::max (maxPk, std::max (computePeak (l), computePeak (r)));
+        }
+        check (maxPk <= 1.01f, "Block size matrix output bounded");
+    }
+    std::printf ("  [OK] Sample rate (22k..384kHz) & block size (1..4096) matrix verified\n");
+}
+
+void testRobustnessAndSanitization ()
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN ();
+    const double inf = std::numeric_limits<double>::infinity ();
+    const float fnan = std::numeric_limits<float>::quiet_NaN ();
+    const float finf = std::numeric_limits<float>::infinity ();
+
+    check (normToStep (nan, 10) == 0, "normToStep(NaN) returns 0");
+    check (normToStep (inf, 10) == 0, "normToStep(+Inf) returns 0");
+    check (normToStep (-inf, 10) == 0, "normToStep(-Inf) returns 0");
+    check (normToStep (5.0, 10) == 10, "normToStep(>1) clamps to stepCount");
+    check (dsp::clampf (fnan, 0.0f, 1.0f) == 0.0f, "clampf(NaN) returns lo");
+    check (dsp::clampf (finf, 0.0f, 1.0f) == 0.0f, "clampf(+Inf) returns lo");
+    check (dsp::softLimit (fnan) == 0.0f, "softLimit(NaN) returns 0");
+    check (std::isfinite (dsp::tapeFeedbackSaturate (finf, fnan)), "tapeFeedbackSaturate(Inf, NaN) finite");
+
+    InstrumentEngine eng;
+    eng.prepare (nan, -1); // falls back cleanly to 44100
+    eng.setHostTempoContext (nan);
+    eng.setHostTempoContext (inf);
+    eng.setHostTempoContext (-100.0);
+    eng.setHostTempoContext (9999.0);
+
+    for (const auto& sp : kParamSpecs)
+    {
+        eng.setParameter (sp.id, nan);
+        eng.setParameter (sp.id, inf);
+        eng.setParameter (sp.id, -inf);
+        eng.setParameter (sp.id, -5.0);
+        eng.setParameter (sp.id, 5.0);
+        const double v = eng.getParameter (sp.id);
+        check (std::isfinite (v) && v >= 0.0 && v <= 1.0, "Parameter stays finite [0..1] after fuzz");
+    }
+
+    // Out-of-range MIDI & corrupted looper events (must never hang or emit NaN)
+    eng.handleNoteOn (-5, 0.8f);
+    eng.handleNoteOn (200, 0.8f);
+    eng.handleNoteOn (60, fnan);
+    eng.handleNoteOn (60, finf);
+    eng.handleNoteOn (60, 0.85f);
+
+    LoopChordEvent badEvs[2] {};
+    badEvs[0] = {nan, -5.0, static_cast<int8_t> (-40), fnan, 99, 0xFF, 1};
+    badEvs[1] = {1e30, inf, static_cast<int8_t> (127), 99.0f, 255, 0xAA, 1};
+    eng.setLoopEvents (badEvs, 2);
+    eng.setParameter (kLoopStateId, stepToNorm (1, 3)); // Play
+
+    std::vector<float> l (512), r (512);
+    for (int b = 0; b < 20; ++b)
+    {
+        eng.processBlock (l.data (), r.data (), 512, nan, true);
+        check (allFinite (l) && allFinite (r), "Engine finite after NaN/corrupt fuzz");
+    }
+    std::printf ("  [OK] NaN/Inf/corrupt-state/extreme-MIDI sanitization verified\n");
+}
+
+void testConcurrentTelemetry ()
+{
+    InstrumentEngine eng;
+    eng.prepare (48000.0, 256);
+    std::atomic<bool> stop {false};
+    std::atomic<int> badReads {0};
+
+    std::thread reader ([&] () {
+        while (!stop.load (std::memory_order_relaxed))
+        {
+            UiTelemetry t {};
+            eng.copyTelemetry (t);
+            if (!std::isfinite (t.peakL) || !std::isfinite (t.peakR) ||
+                !std::isfinite (t.bpm) || t.chordNoteCount > kMaxChordNotes ||
+                t.chordName[sizeof (t.chordName) - 1] != '\0')
+            {
+                badReads.fetch_add (1, std::memory_order_relaxed);
+            }
+        }
+    });
+
+    std::vector<float> l (256), r (256);
+    for (int b = 0; b < 200; ++b)
+    {
+        if (b % 20 == 0) eng.handleNoteOn (60 + (b / 20) % 7, 0.85f);
+        if (b % 20 == 12) eng.handleNoteOff (60 + (b / 20) % 7);
+        if (b == 100) eng.reset ();
+        eng.processBlock (l.data (), r.data (), 256, 120.0, true);
+    }
+    stop.store (true, std::memory_order_relaxed);
+    reader.join ();
+    check (badReads.load () == 0, "Lock-free telemetry seqlock read cleanly under concurrency");
+    std::printf ("  [OK] Concurrent lock-free telemetry stress test verified\n");
+}
+
+void testLifecycleResetAndPanic ()
+{
+    InstrumentEngine eng;
+    std::vector<float> l (256), r (256);
+
+    for (double sr : {44100.0, 96000.0, 48000.0})
+    {
+        eng.prepare (sr, 256);
+        eng.setParameter (kEchoEnableId, 1.0);
+        eng.setParameter (kDrumEnableId, 0.0);
+        eng.handleNoteOn (60, 0.9f);
+        for (int b = 0; b < 20; ++b) eng.processBlock (l.data (), r.data (), 256, 120.0, true);
+        eng.reset ();
+        // Immediately after reset(), output must be clean silence (no stuck voice or echo burst)
+        eng.processBlock (l.data (), r.data (), 256, 120.0, false);
+        check (computePeak (l) < 0.001f && computePeak (r) < 0.001f, "reset() silences voices and echo cleanly");
+
+        eng.handleNoteOn (64, 0.9f);
+        for (int b = 0; b < 10; ++b) eng.processBlock (l.data (), r.data (), 256, 120.0, true);
+        eng.panic ();
+        UiTelemetry t {};
+        for (int b = 0; b < 100; ++b) eng.processBlock (l.data (), r.data (), 256, 120.0, false);
+        eng.copyTelemetry (t);
+        check (allFinite (l) && allFinite (r), "panic() transition stays finite");
+    }
+    std::printf ("  [OK] Lifecycle prepare/reset/re-prepare/panic verified\n");
+}
+
 } // namespace
 
 int main ()
@@ -508,6 +732,11 @@ int main ()
     testChordLooper ();
     testAllFactoryPresets ();
     testIntegrationRegressions ();
+    testIdleStartupNoAcople ();
+    testSampleRatesAndBlockSizes ();
+    testRobustnessAndSanitization ();
+    testConcurrentTelemetry ();
+    testLifecycleResetAndPanic ();
     std::printf ("=== Result: %d passed, %d failed ===\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
 }

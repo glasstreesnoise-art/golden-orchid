@@ -144,3 +144,32 @@ if(SMTG_WIN)
         target_compile_options(golden_orchid PRIVATE /W4 /utf-8 /permissive-)
     endif()
 endif()
+
+option(GOLDEN_ORCHID_BUILD_TESTS "Build standalone DSP/music regression test suite" OFF)
+if(GOLDEN_ORCHID_BUILD_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(golden_orchid_tests
+        tests/test_golden_orchid.cpp
+        source/music/harmony_engine.cpp
+        source/music/performance_engine.cpp
+        source/music/bass_engine.cpp
+        source/music/chord_looper.cpp
+        source/music/drum_sequencer.cpp
+        source/dsp/synth_voice.cpp
+        source/dsp/bass_synth.cpp
+        source/dsp/drum_synth.cpp
+        source/dsp/tape_echo.cpp
+        source/dsp/plate_reverb.cpp
+        source/dsp/presets.cpp
+        source/dsp/instrument_engine.cpp
+    )
+    target_include_directories(golden_orchid_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+    target_compile_definitions(golden_orchid_tests PRIVATE GOLDEN_ORCHID_NO_VST3)
+    target_compile_features(golden_orchid_tests PRIVATE cxx_std_17)
+    target_link_libraries(golden_orchid_tests PRIVATE Threads::Threads)
+    if(MSVC)
+        target_compile_options(golden_orchid_tests PRIVATE /W4 /utf-8 /permissive-)
+    endif()
+    add_test(NAME golden_orchid_regression COMMAND golden_orchid_tests)
+endif()

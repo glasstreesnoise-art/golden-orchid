@@ -75,12 +75,18 @@ jobs:
             -DSMTG_CREATE_BUNDLE_FOR_WINDOWS=ON `
             -DSMTG_CREATE_MODULE_INFO=ON `
             -DSMTG_RUN_VST_VALIDATOR=ON `
-            -DSMTG_USE_STATIC_CRT=ON
+            -DSMTG_USE_STATIC_CRT=ON `
+            -DGOLDEN_ORCHID_BUILD_TESTS=ON
 
-      - name: Build Release (Golden Orchid VST3, moduleinfotool, validator)
+      - name: Build Release (Golden Orchid VST3, moduleinfotool, validator, tests)
         shell: pwsh
         run: |
           cmake --build build --config Release --parallel
+
+      - name: Run DSP & stability regression test suite
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
 
       - name: Verify VST3 bundle layout and moduleinfo.json
         shell: pwsh
