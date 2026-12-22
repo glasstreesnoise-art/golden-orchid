@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <string>
 
 namespace GoldenOrchid {
@@ -60,6 +61,7 @@ std::wstring buildWindowClassName (HMODULE hm)
 
 struct WindowClassGuard
 {
+    std::mutex mutex {};
     HMODULE hm {nullptr};
     std::wstring name {};
     bool registered {false};
@@ -306,12 +308,14 @@ Steinberg::tresult PLUGIN_API GoldenOrchidView::getSize (Steinberg::ViewRect* si
 Steinberg::tresult PLUGIN_API GoldenOrchidView::onSize (Steinberg::ViewRect* newSize)
 {
     if (!newSize) return Steinberg::kResultFalse;
+    const int rawW = static_cast<int> (newSize->right - newSize->left);
+    const int rawH = static_cast<int> (newSize->bottom - newSize->top);
+    const int w = (rawW > 0) ? rawW : kWidth;
+    const int h = (rawH > 0) ? rawH : kHeight;
     Steinberg::ViewRect fixed (newSize->left, newSize->top, newSize->left + kWidth, newSize->top + kHeight);
     setRect (fixed);
     if (hwnd_ && IsWindow (hwnd_))
     {
-        const int w = std::max (1, static_cast<int> (newSize->right - newSize->left));
-        const int h = std::max (1, static_cast<int> (newSize->bottom - newSize->top));
         SetWindowPos (hwnd_, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         InvalidateRect (hwnd_, nullptr, FALSE);
     }
@@ -349,25 +353,28 @@ Steinberg::tresult PLUGIN_API GoldenOrchidView::attached (void* parent, Steinber
     if (!moduleHandle_) moduleHandle_ = GetModuleHandleW (nullptr);
     const std::wstring clsName = buildWindowClassName (moduleHandle_);
 
-    WNDCLASSEXW wc {};
-    wc.cbSize = sizeof (WNDCLASSEXW);
-    if (!GetClassInfoExW (moduleHandle_, clsName.c_str (), &wc))
     {
-        wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = wndProc;
-        wc.hInstance = moduleHandle_;
-        wc.hCursor = LoadCursorW (nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = clsName.c_str ();
-        if (RegisterClassExW (&wc))
+        std::lock_guard<std::mutex> lock (gWindowClassGuard.mutex);
+        WNDCLASSEXW wc {};
+        wc.cbSize = sizeof (WNDCLASSEXW);
+        if (!GetClassInfoExW (moduleHandle_, clsName.c_str (), &wc))
         {
-            gWindowClassGuard.hm = moduleHandle_;
-            gWindowClassGuard.name = clsName;
-            gWindowClassGuard.registered = true;
-        }
-        else if (GetLastError () != ERROR_CLASS_ALREADY_EXISTS)
-        {
-            return Steinberg::kResultFalse;
+            wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
+            wc.lpfnWndProc = wndProc;
+            wc.hInstance = moduleHandle_;
+            wc.hCursor = LoadCursorW (nullptr, IDC_ARROW);
+            wc.hbrBackground = nullptr;
+            wc.lpszClassName = clsName.c_str ();
+            if (RegisterClassExW (&wc))
+            {
+                gWindowClassGuard.hm = moduleHandle_;
+                gWindowClassGuard.name = clsName;
+                gWindowClassGuard.registered = true;
+            }
+            else if (GetLastError () != ERROR_CLASS_ALREADY_EXISTS)
+            {
+                return Steinberg::kResultFalse;
+            }
         }
     }
 
@@ -458,6 +465,7 @@ bool GoldenOrchidView::initGraphics ()
         releaseGraphics ();
         return false;
     }
+    std::memset (bits, 0, static_cast<size_t> (kWidth) * static_cast<size_t> (kHeight) * 4u);
     oldBmp_ = SelectObject (memDc_, dib_);
 
     if (FAILED (D2D1CreateFactory (D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2dFactory_)) || !d2dFactory_)
@@ -520,6 +528,7 @@ bool GoldenOrchidView::initGraphics ()
         return false;
     }
 
+    targetLost_ = false;
     return true;
 }
 
@@ -539,11 +548,11 @@ void GoldenOrchidView::releaseGraphics () noexcept
 
     if (memDc_)
     {
-        if (oldBmp_)
+        if (oldBmp_ && oldBmp_ != HGDI_ERROR)
         {
             SelectObject (memDc_, oldBmp_);
-            oldBmp_ = nullptr;
         }
+        oldBmp_ = nullptr;
         DeleteDC (memDc_);
         memDc_ = nullptr;
     }
@@ -896,7 +905,20 @@ void GoldenOrchidView::drawTapeReel (float cx, float cy, float radius, float ang
 //------------------------------------------------------------------------
 void GoldenOrchidView::paint (HDC targetDc)
 {
-    if (!rt_ || !brush_ || !memDc_) return;
+    if (!rt_ || !brush_ || !memDc_)
+    {
+        if (targetLost_ && targetDc && hwnd_ && IsWindow (hwnd_) && !recreatingTarget_)
+        {
+            recreatingTarget_ = true;
+            const bool ok = initGraphics ();
+            recreatingTarget_ = false;
+            if (!ok) return;
+        }
+        else
+        {
+            return;
+        }
+    }
 
     if (controller_)
     {
@@ -1220,6 +1242,10 @@ void GoldenOrchidView::paint (HDC targetDc)
         if (initGraphics ())
         {
             paint (targetDc);
+        }
+        else
+        {
+            targetLost_ = true;
         }
         recreatingTarget_ = false;
     }

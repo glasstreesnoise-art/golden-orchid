@@ -106,6 +106,7 @@ private:
     HBITMAP dib_ {nullptr};
     HGDIOBJ oldBmp_ {nullptr};
     bool recreatingTarget_ {false};
+    bool targetLost_ {false};
 
     ID2D1Factory* d2dFactory_ {nullptr};
     ID2D1DCRenderTarget* rt_ {nullptr};
