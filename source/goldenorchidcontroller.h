@@ -32,6 +32,9 @@ public:
 
     // Helpers invoked by our custom GUI (UI thread only)
     void setParamFromGui (Steinberg::Vst::ParamID tag, double normValue);
+    void beginParamEdit (Steinberg::Vst::ParamID tag);
+    void updateParamEdit (Steinberg::Vst::ParamID tag, double normValue);
+    void endParamEdit (Steinberg::Vst::ParamID tag);
     void applyPresetFromGui (int presetIndex);
     void sendGuiNote (int pitch, bool isOn);
     void sendGuiPanic ();

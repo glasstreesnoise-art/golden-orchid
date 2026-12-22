@@ -282,6 +282,27 @@ void Controller::setParamFromGui (Steinberg::Vst::ParamID tag, double normValue)
 }
 
 //------------------------------------------------------------------------
+void Controller::beginParamEdit (Steinberg::Vst::ParamID tag)
+{
+    beginEdit (tag);
+}
+
+//------------------------------------------------------------------------
+void Controller::updateParamEdit (Steinberg::Vst::ParamID tag, double normValue)
+{
+    if (!std::isfinite (normValue)) return;
+    const double clamped = std::clamp (normValue, 0.0, 1.0);
+    setParamNormalized (tag, clamped);
+    performEdit (tag, clamped);
+}
+
+//------------------------------------------------------------------------
+void Controller::endParamEdit (Steinberg::Vst::ParamID tag)
+{
+    endEdit (tag);
+}
+
+//------------------------------------------------------------------------
 void Controller::applyPresetFromGui (int presetIndex)
 {
     if (applyingPreset_) return;

@@ -69,13 +69,14 @@ private:
     };
 
     static LRESULT CALLBACK wndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
-    LRESULT handleMessage (UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT handleMessage (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     bool initGraphics ();
     void releaseGraphics () noexcept;
     void rebuildControls ();
     void paint (HDC targetDc);
     void releasePressedKey () noexcept;
+    void endActiveParamEdit () noexcept;
 
     // Drawing helpers
     void setColor (UINT32 rgb, float alpha = 1.0f);
@@ -124,6 +125,8 @@ private:
     int dragIdx_ {-1};
     float dragStartY_ {0.0f};
     double dragStartVal_ {0.0};
+    bool isEditingParam_ {false};
+    uint32_t editingParamId_ {0};
     int pressedKey_ {-1};
 
     // Animation state
