@@ -228,11 +228,16 @@ void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, co
         float fbL = lpL_.process (hpL_.process (wetL * (1.0f - modeCross) + wetR * modeCross));
         float fbR = lpR_.process (hpR_.process (wetR * (1.0f - modeCross) + wetL * modeCross));
 
-        if (hissAmp > 0.00001f && active)
+        const bool hasInput = (std::fabs (inL) > 1.0e-6f || std::fabs (inR) > 1.0e-6f);
+        if (hissAmp > 0.00001f && active && hasInput)
         {
             const float hiss = hissLp_.process (rng_.nextBipolar ()) * hissAmp;
             fbL += hiss;
             fbR -= hiss * 0.85f;
+        }
+        else if (!hasInput)
+        {
+            hissLp_.reset ();
         }
 
         // Unity small-signal tape saturation keeps feedback strictly controlled (no idle acople)
