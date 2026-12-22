@@ -69,6 +69,16 @@ Steinberg::tresult PLUGIN_API Processor::terminate ()
     isProcessing_.store (false, std::memory_order_release);
     isActive_.store (false, std::memory_order_release);
     clearPendingGuiActions ();
+    {
+        std::lock_guard<std::mutex> lock (stateMutex_);
+        isPrepared_ = false;
+        pendingParamMask_.fill (0);
+        pendingPresetIndex_ = -1;
+        pendingLoopCount_ = 0;
+        hasPendingLoop_ = false;
+        appliedStateSeq_.store (pendingStateSeq_.load (std::memory_order_relaxed), std::memory_order_release);
+        engine_.reset ();
+    }
     return AudioEffect::terminate ();
 }
 
@@ -78,7 +88,12 @@ Steinberg::tresult PLUGIN_API Processor::setActive (Steinberg::TBool state)
     if (state)
     {
         std::lock_guard<std::mutex> lock (stateMutex_);
-        applyPendingStateIfAny ();
+        if (!isPrepared_)
+        {
+            engine_.prepare (sampleRate_, maxBlockSize_);
+            isPrepared_ = true;
+        }
+        applyPendingStateLocked ();
         clearPendingGuiActions ();
         isActive_.store (true, std::memory_order_release);
     }
@@ -117,8 +132,9 @@ Steinberg::tresult PLUGIN_API Processor::setupProcessing (Steinberg::Vst::Proces
                    newSetup.sampleRate > 8000.0 && newSetup.sampleRate <= 768000.0)
                       ? newSetup.sampleRate
                       : 44100.0;
-    const int maxBlock = (newSetup.maxSamplesPerBlock > 0) ? newSetup.maxSamplesPerBlock : 1024;
-    engine_.prepare (sampleRate_, maxBlock);
+    maxBlockSize_ = (newSetup.maxSamplesPerBlock > 0) ? newSetup.maxSamplesPerBlock : 1024;
+    engine_.prepare (sampleRate_, maxBlockSize_);
+    isPrepared_ = true;
     return AudioEffect::setupProcessing (newSetup);
 }
 
@@ -195,13 +211,10 @@ void Processor::flushGuiActions () noexcept
 }
 
 //------------------------------------------------------------------------
-void Processor::applyPendingStateIfAny () noexcept
+void Processor::applyPendingStateLocked () noexcept
 {
     const uint32_t seq = pendingStateSeq_.load (std::memory_order_acquire);
     if (seq == appliedStateSeq_.load (std::memory_order_acquire)) return;
-
-    std::unique_lock<std::mutex> lock (stateMutex_, std::try_to_lock);
-    if (!lock.owns_lock ()) return; // retry next audio block without blocking
 
     // Restore loop events BEFORE kLoopStateId so saved Rec/Overdub never clears restored phrases.
     if (hasPendingLoop_)
@@ -240,7 +253,19 @@ void Processor::applyPendingStateIfAny () noexcept
         pendingPresetIndex_ = -1;
     }
 
-    appliedStateSeq_.store (pendingStateSeq_.load (std::memory_order_relaxed), std::memory_order_release);
+    appliedStateSeq_.store (seq, std::memory_order_release);
+}
+
+//------------------------------------------------------------------------
+void Processor::applyPendingStateIfAny () noexcept
+{
+    const uint32_t seq = pendingStateSeq_.load (std::memory_order_acquire);
+    if (seq == appliedStateSeq_.load (std::memory_order_acquire)) return;
+
+    std::unique_lock<std::mutex> lock (stateMutex_, std::try_to_lock);
+    if (!lock.owns_lock ()) return; // retry next audio block without blocking
+
+    applyPendingStateLocked ();
 }
 
 //------------------------------------------------------------------------
@@ -736,38 +761,7 @@ Steinberg::tresult PLUGIN_API Processor::setState (Steinberg::IBStream* state)
 
         if (!isActive_.load (std::memory_order_acquire))
         {
-            if (hasPendingLoop_)
-            {
-                engine_.setLoopEvents (pendingLoopEvents_.data (), pendingLoopCount_);
-                hasPendingLoop_ = false;
-            }
-            for (const auto& spec : kParamSpecs)
-            {
-                if (spec.id < kMaxParamId && pendingParamMask_[spec.id])
-                {
-                    if (spec.id == kLoopStateId)
-                    {
-                        int32_t st = normToStep (pendingParams_[spec.id], 3);
-                        if (st == 2 || st == 3)
-                            st = (engine_.getLoopEventCount () > 0) ? 1 : 0;
-                        const double safeLoopNorm = stepToNorm (st, 3);
-                        engine_.setParameter (spec.id, safeLoopNorm);
-                        shadowParams_[kLoopStateId].store (safeLoopNorm, std::memory_order_relaxed);
-                    }
-                    else if (spec.id != kPresetId && spec.id != kLoopUndoId &&
-                             spec.id != kLoopClearId && spec.id != kPanicId)
-                    {
-                        engine_.setParameter (spec.id, pendingParams_[spec.id]);
-                    }
-                    pendingParamMask_[spec.id] = 0;
-                }
-            }
-            if (pendingPresetIndex_ >= 0)
-            {
-                engine_.setPresetIndexSilently (pendingPresetIndex_);
-                pendingPresetIndex_ = -1;
-            }
-            appliedStateSeq_.store (pendingStateSeq_.load (std::memory_order_relaxed), std::memory_order_release);
+            applyPendingStateLocked ();
         }
     }
 

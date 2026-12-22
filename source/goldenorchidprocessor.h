@@ -43,6 +43,7 @@ private:
 
     void pushGuiNote (int32_t pitch, bool isOn) noexcept;
     void flushGuiActions () noexcept;
+    void applyPendingStateLocked () noexcept;
     void applyPendingStateIfAny () noexcept;
     void syncShadowStateAfterProcess () noexcept;
     void clearPendingGuiActions () noexcept;
@@ -53,6 +54,8 @@ private:
 
     InstrumentEngine engine_ {};
     double sampleRate_ {44100.0};
+    int maxBlockSize_ {1024};
+    bool isPrepared_ {false};
     double lastHostBpm_ {110.0};
     std::atomic<bool> isInitialized_ {false};
     std::atomic<bool> isActive_ {false};
