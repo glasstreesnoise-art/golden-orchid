@@ -1280,6 +1280,920 @@ void testP0SoundIdentityFixes ()
     std::printf ("  [OK] P0 sound identity fixes verified (drum send, drift SR, smoothing, tail hiss gate)\n");
 }
 
+void testP1TapeEchoSonicFidelity ()
+{
+    constexpr double sr = 48000.0;
+    constexpr int block = 256;
+    std::vector<float> l (block), r (block);
+
+    auto runSine = [&] (const TapeEchoParams& ep, double testSr, double freqHz, float amp,
+                        int totalSamples, std::vector<float>& outL, std::vector<float>& outR) {
+        TapeEcho echo;
+        echo.prepare (testSr);
+        outL.assign (static_cast<size_t> (totalSamples), 0.0f);
+        outR.assign (static_cast<size_t> (totalSamples), 0.0f);
+        double phase = 0.0;
+        const double inc = dsp::kTwoPi * freqHz / testSr;
+        for (int pos = 0; pos < totalSamples; pos += block)
+        {
+            const int n = std::min (block, totalSamples - pos);
+            for (int i = 0; i < n; ++i)
+            {
+                const float s = static_cast<float> (std::sin (phase) * amp);
+                phase += inc;
+                if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                l[i] = s;
+                r[i] = s;
+            }
+            echo.processBlock (l.data (), r.data (), nullptr, nullptr, n, ep);
+            for (int i = 0; i < n; ++i)
+            {
+                outL[static_cast<size_t> (pos + i)] = l[i];
+                outR[static_cast<size_t> (pos + i)] = r[i];
+            }
+        }
+    };
+
+    auto sliceRms = [] (const std::vector<float>& buf, int start, int count) -> float {
+        double sum = 0.0;
+        int n = 0;
+        const int end = std::min (static_cast<int> (buf.size ()), start + count);
+        for (int i = std::max (0, start); i < end; ++i)
+        {
+            const double v = buf[static_cast<size_t> (i)];
+            sum += v * v;
+            ++n;
+        }
+        return (n > 0) ? static_cast<float> (std::sqrt (sum / n)) : 0.0f;
+    };
+
+    auto measureThd = [] (const std::vector<float>& buf, int start, int count, double testSr, double f0) -> double {
+        double re1 = 0.0, im1 = 0.0;
+        double harmSq = 0.0;
+        const int end = std::min (static_cast<int> (buf.size ()), start + count);
+        const int n = end - start;
+        if (n <= 0) return 0.0;
+        for (int h = 1; h <= 5; ++h)
+        {
+            const double freq = f0 * h;
+            if (freq >= testSr * 0.48) break;
+            double re = 0.0, im = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double w = 0.5 * (1.0 - std::cos (dsp::kTwoPi * i / n));
+                const double s = buf[static_cast<size_t> (start + i)] * w;
+                const double ang = dsp::kTwoPi * freq * i / testSr;
+                re += s * std::cos (ang);
+                im -= s * std::sin (ang);
+            }
+            const double magSq = re * re + im * im;
+            if (h == 1) { re1 = re; im1 = im; }
+            else { harmSq += magSq; }
+        }
+        const double f1Sq = re1 * re1 + im1 * im1;
+        return (f1Sq > 1e-18) ? std::sqrt (harmSq / f1Sq) : 0.0;
+    };
+
+    // 1. P1-1: Record & feedback soft saturation, pre/de-emphasis coherence, no clipping or level jump
+    {
+        TapeEchoParams base;
+        base.enabled = true;
+        base.mode = TapeEchoMode::StudioClean;
+        base.headCombo = 2; // H3 Long
+        base.tempoSync = false;
+        base.timeNorm = 0.2f; // ~90 ms
+        base.feedback = 0.0f;
+        base.saturation = 0.0f;
+        base.wear = 0.0f;
+        base.wow = 0.0f;
+        base.flutter = 0.0f;
+        base.stereoSpread = 0.0f;
+        base.hiss = 0.0f;
+        base.mix = 1.0f;
+
+        auto measureWetSineRms = [&] (const TapeEchoParams& ep, double freqHz, float amp) -> float {
+            std::vector<float> ol, or_;
+            runSine (ep, sr, freqHz, amp, 36000, ol, or_);
+            double phase = 0.0;
+            const double inc = dsp::kTwoPi * freqHz / sr;
+            double sum = 0.0;
+            int n = 0;
+            for (int i = 0; i < 36000; ++i)
+            {
+                const float d = static_cast<float> (std::sin (phase) * amp);
+                phase += inc;
+                if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                if (i >= 22000)
+                {
+                    const float w = (ol[static_cast<size_t> (i)] - d * 0.58f) / 0.88f;
+                    sum += static_cast<double> (w) * w;
+                    ++n;
+                }
+            }
+            return static_cast<float> (std::sqrt (sum / std::max (1, n)));
+        };
+
+        const float r400 = measureWetSineRms (base, 400.0, 0.2f);
+        const float r6k = measureWetSineRms (base, 6000.0, 0.2f);
+        const float hfRatio = r6k / std::max (1e-6f, r400);
+        check (hfRatio > 0.94f && hfRatio < 1.06f,
+               "P1-1: Pre-emphasis/de-emphasis pair is coherent (flat HF response at sat=0)");
+        std::printf ("  [OK] P1-1 pre/de-emph HF ratio (6k/400Hz)=%.4f\n", hfRatio);
+
+        TapeEchoParams satOn = base;
+        satOn.mode = TapeEchoMode::WarmRE201;
+        satOn.saturation = 0.9f;
+        satOn.feedback = 0.45f;
+        TapeEchoParams satOff = satOn;
+        satOff.saturation = 0.0f;
+
+        std::vector<float> drySatL, drySatR, hotSatL, hotSatR;
+        runSine (satOff, sr, 300.0, 0.65f, 36000, drySatL, drySatR);
+        runSine (satOn, sr, 300.0, 0.65f, 36000, hotSatL, hotSatR);
+        const double thdOff = measureThd (drySatL, 20000, 12000, sr, 300.0);
+        const double thdOn = measureThd (hotSatL, 20000, 12000, sr, 300.0);
+        check (thdOn > thdOff * 2.0 && thdOn > 0.01 && thdOn < 0.35,
+               "P1-1: Tape saturation adds warm bounded harmonics without harsh digital clipping");
+        check (allFinite (hotSatL) && computePeak (hotSatL) <= 1.05f,
+               "P1-1: Hot record + feedback saturation stays finite and bounded");
+
+        // Smooth small-signal continuity when sweeping saturation 0 -> 1
+        TapeEchoParams sLow = base, sHigh = base;
+        sLow.mode = TapeEchoMode::WarmRE201;
+        sHigh.mode = TapeEchoMode::WarmRE201;
+        sLow.saturation = 0.0f;
+        sHigh.saturation = 1.0f;
+        std::vector<float> sLowL, sLowR, sHighL, sHighR;
+        runSine (sLow, sr, 440.0, 0.05f, 24000, sLowL, sLowR);
+        runSine (sHigh, sr, 440.0, 0.05f, 24000, sHighL, sHighR);
+        const float smallRatio = sliceRms (sHighL, 14000, 8000) / std::max (1e-6f, sliceRms (sLowL, 14000, 8000));
+        check (smallRatio > 0.85f && smallRatio < 1.15f,
+               "P1-1: Small-signal level stays continuous across saturation 0..1");
+    }
+
+    // 2. P1-2: RMS head compensation, dedicated feedback tap, and 44-combo feedback stability
+    {
+        TapeEchoParams ep;
+        ep.enabled = true;
+        ep.mode = TapeEchoMode::StudioClean;
+        ep.tempoSync = false;
+        ep.timeNorm = 0.30f; // ~125 ms
+        ep.feedback = 0.0f;
+        ep.saturation = 0.0f;
+        ep.wear = 0.0f;
+        ep.wow = 0.0f;
+        ep.flutter = 0.0f;
+        ep.stereoSpread = 0.0f;
+        ep.hiss = 0.0f;
+        ep.mix = 1.0f;
+
+        std::vector<float> singleL, singleR, lushL, lushR;
+        ep.headCombo = 2; // H3 Long
+        runSine (ep, sr, 440.0, 0.25f, 36000, singleL, singleR);
+        ep.headCombo = 4; // H1+H2+H3 Lush
+        runSine (ep, sr, 440.0, 0.25f, 36000, lushL, lushR);
+        // Subtract dry portion (mix=1 keeps 0.58*dry + 0.88*wet)
+        const float rmsSingle = sliceRms (singleL, 20000, 12000);
+        const float rmsLush = sliceRms (lushL, 20000, 12000);
+        const float ratio = rmsLush / std::max (1e-6f, rmsSingle);
+        // With uncorrelated taps or phase mixing, check RMS-compensated energy on white noise
+        auto measureNoiseWetRms = [&] (int hcIdx) -> float {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams p = ep;
+            p.headCombo = hcIdx;
+            dsp::FastRng rng;
+            rng.seed (12345u);
+            constexpr int kTotal = 48000;
+            std::vector<float> wet (static_cast<size_t> (kTotal), 0.0f);
+            for (int pos = 0; pos < kTotal; pos += block)
+            {
+                const int n = std::min (block, kTotal - pos);
+                std::vector<float> dry (static_cast<size_t> (n));
+                for (int i = 0; i < n; ++i)
+                {
+                    const float s = rng.nextBipolar () * 0.25f;
+                    dry[static_cast<size_t> (i)] = s;
+                    l[i] = s;
+                    r[i] = s;
+                }
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, n, p);
+                for (int i = 0; i < n; ++i)
+                    wet[static_cast<size_t> (pos + i)] = (l[i] - dry[static_cast<size_t> (i)] * 0.58f) / 0.88f;
+            }
+            return sliceRms (wet, 24000, 20000);
+        };
+        const float wSingle = measureNoiseWetRms (2);
+        const float wLush = measureNoiseWetRms (4);
+        const float wRatio = wLush / std::max (1e-6f, wSingle);
+        check (std::isfinite (ratio) && wRatio > 0.85f && wRatio < 1.15f,
+               "P1-2: RMS head compensation matches single-head and 3-head loudness (~0 dB)");
+
+        // Dedicated feedback tap test on Golden Ratio (h1=0.382, h2=0.618, h3=1.00):
+        // With fb=0.70 and impulse at t=0, no playback head sits at 2*0.382 = 0.764*T,
+        // so dedicated H3 feedback tap produces near-zero signal there (no chaotic cross-head multiplication).
+        {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams p = ep;
+            p.headCombo = 8; // Golden Ratio: 0.382, 0.618, 1.00
+            p.timeNorm = 0.50f; // 237 ms? compute exact T using dry-subtracted H3 peak
+            p.feedback = 0.70f;
+            constexpr int kTotal = 48000;
+            std::vector<float> wet (static_cast<size_t> (kTotal), 0.0f);
+            for (int pos = 0; pos < kTotal; pos += block)
+            {
+                const int n = std::min (block, kTotal - pos);
+                for (int i = 0; i < n; ++i)
+                {
+                    const float s = (pos == 0 && i == 0) ? 0.8f : 0.0f;
+                    l[i] = s;
+                    r[i] = s;
+                }
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, n, p);
+                for (int i = 0; i < n; ++i)
+                {
+                    const float d = (pos == 0 && i == 0) ? 0.8f : 0.0f;
+                    wet[static_cast<size_t> (pos + i)] = (l[i] - d * 0.58f) / 0.88f;
+                }
+            }
+            // Locate exact H3 first repeat between 0.25s and 0.45s
+            int h3Idx = -1;
+            float h3Pk = 0.0f;
+            for (int i = static_cast<int> (sr * 0.25); i < static_cast<int> (sr * 0.45); ++i)
+            {
+                const float a = std::fabs (wet[static_cast<size_t> (i)]);
+                if (a > h3Pk) { h3Pk = a; h3Idx = i; }
+            }
+            // Wait: if delayMsSm_ started at 360ms and glided, measure peak near 2*0.382*h3Idx
+            const int ghostStart = static_cast<int> (h3Idx * 0.70);
+            const int ghostEnd = static_cast<int> (h3Idx * 0.84);
+            float ghostPk = 0.0f;
+            for (int i = ghostStart; i < ghostEnd && i < kTotal; ++i)
+                ghostPk = std::max (ghostPk, std::fabs (wet[static_cast<size_t> (i)]));
+            check (h3Pk > 0.05f && ghostPk < h3Pk * 0.10f,
+                   "P1-2: Dedicated feedback tap avoids spurious 2*H1 feedback ghost at 0.764*T");
+        }
+
+        // All 4 modes x all 11 head combos at high feedback (0.95) stay finite and bounded
+        for (int mode = 0; mode < 4; ++mode)
+        {
+            for (int hc = 0; hc < 11; ++hc)
+            {
+                TapeEcho echo;
+                echo.prepare (sr);
+                TapeEchoParams p = ep;
+                p.mode = static_cast<TapeEchoMode> (mode);
+                p.headCombo = hc;
+                p.feedback = 0.95f;
+                p.saturation = 0.7f;
+                p.wear = 0.5f;
+                p.hiss = 0.2f;
+                p.stereoSpread = 0.8f;
+                float maxPk = 0.0f;
+                for (int b = 0; b < 180; ++b)
+                {
+                    std::fill (l.begin (), l.end (), 0.0f);
+                    std::fill (r.begin (), r.end (), 0.0f);
+                    if (b == 0) { l[0] = 0.85f; r[0] = 0.85f; }
+                    echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, p);
+                    check (allFinite (l) && allFinite (r), "P1-2: High-feedback combo finite");
+                    maxPk = std::max (maxPk, std::max (computePeak (l), computePeak (r)));
+                }
+                check (maxPk <= 1.25f, "P1-2: High-feedback combo bounded");
+            }
+        }
+        std::printf ("  [OK] P1-2 RMS ratio (Lush/Single)=%.3f\n", wRatio);
+    }
+
+    // 3. P1-3: Symmetric stereo image & mono compatibility
+    {
+        for (int hc = 0; hc < 11; ++hc)
+        {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams p;
+            p.enabled = true;
+            p.mode = TapeEchoMode::WarmRE201;
+            p.headCombo = hc;
+            p.tempoSync = false;
+            p.timeNorm = 0.30f;
+            p.feedback = 0.40f;
+            p.saturation = 0.2f;
+            p.wear = 0.2f;
+            p.wow = 0.0f;
+            p.flutter = 0.0f;
+            p.stereoSpread = 0.0f;
+            p.hiss = 0.0f;
+            p.mix = 1.0f;
+
+            std::vector<float> outL, outR;
+            runSine (p, sr, 440.0, 0.2f, 24000, outL, outR);
+            float maxDiff = 0.0f;
+            for (size_t i = 0; i < outL.size (); ++i)
+                maxDiff = std::max (maxDiff, std::fabs (outL[i] - outR[i]));
+            check (maxDiff < 1.0e-6f, "P1-3: Mono input at spread=0 produces exact L==R symmetry");
+        }
+
+        // Multi-head spread=1.0: audible width, balanced L/R, strong mono compatibility (no cancellation)
+        for (int hc : {3, 4, 5, 6, 7, 8, 9, 10})
+        {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams p;
+            p.enabled = true;
+            p.mode = TapeEchoMode::WarmRE201;
+            p.headCombo = hc;
+            p.tempoSync = false;
+            p.timeNorm = 0.30f;
+            p.feedback = 0.35f;
+            p.saturation = 0.0f;
+            p.wear = 0.0f;
+            p.wow = 0.0f;
+            p.flutter = 0.0f;
+            p.stereoSpread = 1.0f;
+            p.hiss = 0.0f;
+            p.mix = 1.0f;
+
+            dsp::FastRng rng;
+            rng.seed (54321u);
+            constexpr int kTotal = 40000;
+            std::vector<float> wetL (static_cast<size_t> (kTotal)), wetR (static_cast<size_t> (kTotal));
+            std::vector<float> monoSum (static_cast<size_t> (kTotal)), sideDiff (static_cast<size_t> (kTotal));
+            for (int pos = 0; pos < kTotal; pos += block)
+            {
+                const int n = std::min (block, kTotal - pos);
+                std::vector<float> dry (static_cast<size_t> (n));
+                for (int i = 0; i < n; ++i)
+                {
+                    const float s = rng.nextBipolar () * 0.2f;
+                    dry[static_cast<size_t> (i)] = s;
+                    l[i] = s;
+                    r[i] = s;
+                }
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, n, p);
+                for (int i = 0; i < n; ++i)
+                {
+                    const float wl = (l[i] - dry[static_cast<size_t> (i)] * 0.58f) / 0.88f;
+                    const float wr = (r[i] - dry[static_cast<size_t> (i)] * 0.58f) / 0.88f;
+                    wetL[static_cast<size_t> (pos + i)] = wl;
+                    wetR[static_cast<size_t> (pos + i)] = wr;
+                    monoSum[static_cast<size_t> (pos + i)] = 0.5f * (wl + wr);
+                    sideDiff[static_cast<size_t> (pos + i)] = 0.5f * (wl - wr);
+                }
+            }
+            const float rL = sliceRms (wetL, 18000, 18000);
+            const float rR = sliceRms (wetR, 18000, 18000);
+            const float rMono = sliceRms (monoSum, 18000, 18000);
+            const float rSide = sliceRms (sideDiff, 18000, 18000);
+            const float bal = rL / std::max (1e-6f, rR);
+            const float monoCompat = rMono / std::max (1e-6f, 0.5f * (rL + rR));
+            check (rSide > 0.005f, "P1-3: Multi-head spread=1 produces true stereo width");
+            check (bal > 0.82f && bal < 1.22f, "P1-3: Multi-head stereo L/R balance symmetric");
+            check (monoCompat > 0.85f, "P1-3: Multi-head stereo preserves mono compatibility");
+        }
+
+        // Single-head swap symmetry: (A, 0) vs (0, A)
+        // At spread=1.0, fixed +/-0.09 ms azimuth micro-width creates natural stereo width
+        // with identical L/R energy under channel swap and rock-solid mono compatibility.
+        {
+            TapeEcho e1, e2;
+            e1.prepare (sr);
+            e2.prepare (sr);
+            TapeEchoParams p;
+            p.enabled = true;
+            p.mode = TapeEchoMode::StudioClean;
+            p.headCombo = 2; // H3 Long
+            p.tempoSync = false;
+            p.timeNorm = 0.25f;
+            p.feedback = 0.3f;
+            p.saturation = 0.0f;
+            p.wear = 0.0f;
+            p.wow = 0.0f;
+            p.flutter = 0.0f;
+            p.stereoSpread = 1.0f;
+            p.hiss = 0.0f;
+            p.mix = 1.0f;
+
+            // Use a short smooth tone burst (not a Nyquist Dirac impulse) so Hermite frac phase doesn't skew RMS
+            double sumL1 = 0.0, sumR1 = 0.0, sumL2 = 0.0, sumR2 = 0.0;
+            for (int b = 0; b < 100; ++b)
+            {
+                std::vector<float> l1 (block, 0.0f), r1 (block, 0.0f);
+                std::vector<float> l2 (block, 0.0f), r2 (block, 0.0f);
+                if (b < 4)
+                {
+                    for (int i = 0; i < block; ++i)
+                    {
+                        const int k = b * block + i;
+                        const float env = 0.5f * (1.0f - std::cos (dsp::kTwoPiF * k / (4.0f * block)));
+                        const float s = 0.4f * env * std::sin (dsp::kTwoPiF * 440.0f * k / static_cast<float> (sr));
+                        l1[i] = s;
+                        r2[i] = s;
+                    }
+                }
+                e1.processBlock (l1.data (), r1.data (), nullptr, nullptr, block, p);
+                e2.processBlock (l2.data (), r2.data (), nullptr, nullptr, block, p);
+                for (int i = 0; i < block; ++i)
+                {
+                    sumL1 += static_cast<double> (l1[i]) * l1[i];
+                    sumR1 += static_cast<double> (r1[i]) * r1[i];
+                    sumL2 += static_cast<double> (l2[i]) * l2[i];
+                    sumR2 += static_cast<double> (r2[i]) * r2[i];
+                }
+            }
+            const double rmsL1 = std::sqrt (sumL1), rmsR1 = std::sqrt (sumR1);
+            const double rmsL2 = std::sqrt (sumL2), rmsR2 = std::sqrt (sumR2);
+            const double swapErr1 = std::fabs (rmsL1 - rmsR2) / std::max (1e-6, rmsL1);
+            const double swapErr2 = std::fabs (rmsR1 - rmsL2) / std::max (1e-6, rmsR1);
+            check (swapErr1 < 0.01 && swapErr2 < 0.01,
+                   "P1-3: Single-head stereo energy is strictly L/R swap-symmetric");
+            std::printf ("  [OK] P1-3 single-head swap err: L1/R2=%.5f, R1/L2=%.5f\n", swapErr1, swapErr2);
+
+            // Verify single-head 220 Hz mono compatibility at spread=1.0
+            std::vector<float> ol, or_;
+            runSine (p, sr, 220.0, 0.25f, 36000, ol, or_);
+            double phase = 0.0;
+            const double inc = dsp::kTwoPi * 220.0 / sr;
+            double mSum = 0.0, lSum = 0.0, rSum = 0.0;
+            for (int i = 0; i < 36000; ++i)
+            {
+                const float d = static_cast<float> (std::sin (phase) * 0.25);
+                phase += inc;
+                if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                if (i >= 22000)
+                {
+                    const float wl = (ol[static_cast<size_t> (i)] - d * 0.58f) / 0.88f;
+                    const float wr = (or_[static_cast<size_t> (i)] - d * 0.58f) / 0.88f;
+                    const float wm = 0.5f * (wl + wr);
+                    mSum += static_cast<double> (wm) * wm;
+                    lSum += static_cast<double> (wl) * wl;
+                    rSum += static_cast<double> (wr) * wr;
+                }
+            }
+            const double monoCompat = std::sqrt (mSum) / std::max (1e-6, 0.5 * (std::sqrt (lSum) + std::sqrt (rSum)));
+            check (monoCompat > 0.98, "P1-3: Single-head spread=1 preserves 220 Hz mono compatibility");
+        }
+    }
+
+    // 4. P1-4: Progressive 2-pole degradation & subtle head bump
+    {
+        TapeEchoParams p;
+        p.enabled = true;
+        p.mode = TapeEchoMode::WarmRE201;
+        p.headCombo = 2; // H3 Long
+        p.tempoSync = false;
+        p.timeNorm = 0.30f;
+        p.feedback = 0.72f;
+        p.saturation = 0.0f;
+        p.wow = 0.0f;
+        p.flutter = 0.0f;
+        p.stereoSpread = 0.0f;
+        p.hiss = 0.0f;
+        p.mix = 1.0f;
+
+        auto measureWetRmsAt = [&] (const TapeEchoParams& ep, double freqHz, int total, int skip) -> float {
+            std::vector<float> ol, or_;
+            runSine (ep, sr, freqHz, 0.2f, total, ol, or_);
+            double phase = 0.0;
+            const double inc = dsp::kTwoPi * freqHz / sr;
+            double sum = 0.0;
+            int n = 0;
+            for (int i = 0; i < total; ++i)
+            {
+                const float d = static_cast<float> (std::sin (phase) * 0.2);
+                phase += inc;
+                if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                if (i >= skip)
+                {
+                    const float w = (ol[static_cast<size_t> (i)] - d * 0.58f) / 0.88f;
+                    sum += static_cast<double> (w) * w;
+                    ++n;
+                }
+            }
+            return static_cast<float> (std::sqrt (sum / std::max (1, n)));
+        };
+
+        // Measure 4 kHz tone burst strictly on Repeat #2 (after 1st pass through feedback 2-pole LP)
+        auto measureBurstRepeat2 = [&] (float wearVal) -> float {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams ep = p;
+            ep.timeNorm = 0.65f; // ~360 ms (matches delayMsSm_ init, zero glide)
+            ep.wear = wearVal;
+            ep.feedback = 0.75f;
+            // Warm up nothing; send a 20 ms 4 kHz burst at t=0
+            const int total = static_cast<int> (sr * 1.1);
+            std::vector<float> out (static_cast<size_t> (total), 0.0f);
+            const int burstLen = static_cast<int> (sr * 0.02);
+            for (int pos = 0; pos < total; pos += block)
+            {
+                const int n = std::min (block, total - pos);
+                for (int i = 0; i < n; ++i)
+                {
+                    const int k = pos + i;
+                    float s = 0.0f;
+                    if (k < burstLen)
+                    {
+                        const float env = 0.5f * (1.0f - std::cos (dsp::kTwoPiF * k / burstLen));
+                        s = 0.3f * env * std::sin (dsp::kTwoPiF * 4000.0f * k / static_cast<float> (sr));
+                    }
+                    l[i] = s;
+                    r[i] = s;
+                }
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, n, ep);
+                for (int i = 0; i < n; ++i) out[static_cast<size_t> (pos + i)] = l[i];
+            }
+            // Repeat #2 sits around 2 * 0.360s = 0.72s (window 0.62..0.85s)
+            return sliceRms (out, static_cast<int> (sr * 0.62), static_cast<int> (sr * 0.23));
+        };
+
+        const float rFresh = measureBurstRepeat2 (0.0f);
+        const float rWorn = measureBurstRepeat2 (1.0f);
+        check (rFresh > 0.005f && rWorn < rFresh * 0.45f,
+               "P1-4: Progressive 2-pole LP darkens worn Repeat #2 substantially");
+
+        // Subtle head bump check at 92 Hz vs 400 Hz (fb=0, wear=0, WarmRE201)
+        TapeEchoParams hb = p;
+        hb.feedback = 0.0f;
+        hb.wear = 0.0f;
+        const float w92 = measureWetRmsAt (hb, 92.0, 36000, 22000);
+        const float w400 = measureWetRmsAt (hb, 400.0, 36000, 22000);
+        const float bumpDb = 20.0f * std::log10 (std::max (1e-6f, w92) / std::max (1e-6f, w400));
+        check (bumpDb > 0.2f && bumpDb < 3.5f,
+               "P1-4: Subtle Warm RE-201 head bump adds gentle low-end warmth without boominess");
+        std::printf ("  [OK] P1-4 head bump (92Hz vs 400Hz)=%+.2f dB, 4kHz repeat2 worn/fresh=%.3f\n",
+                     bumpDb, rWorn / std::max (1e-6f, rFresh));
+
+        // Verify head bump + HPF never causes sub-bass runaway at fb=1.0 across modes
+        for (int mode = 0; mode < 4; ++mode)
+        {
+            for (double lowFreq : {65.0, 92.0, 120.0})
+            {
+                TapeEchoParams lf = p;
+                lf.mode = static_cast<TapeEchoMode> (mode);
+                lf.feedback = 1.0f;
+                lf.wear = 0.0f;
+                std::vector<float> ol, or_;
+                runSine (lf, sr, lowFreq, 0.25f, 48000, ol, or_);
+                check (allFinite (ol) && computePeak (ol) <= 1.25f,
+                       "P1-4: Head bump + feedback HPF stays strictly bounded at fb=1.0");
+            }
+        }
+    }
+
+    // 5. P1-5: Organic non-periodic modulation, pitch bounds, and multi-SR consistency
+    {
+        auto measureModStats = [] (double testSr, float wow, float flutter, float wear, TapeEchoMode mode,
+                                   double& outStdMs, double& outMaxDevMs, double& outWinDiff) {
+            TapeEcho echo;
+            echo.prepare (testSr);
+            TapeEchoParams ep;
+            ep.enabled = true;
+            ep.mode = mode;
+            ep.headCombo = 2; // H3 Long
+            ep.tempoSync = false;
+            ep.timeNorm = 0.25f;
+            ep.feedback = 0.0f;
+            ep.saturation = 0.0f;
+            ep.wear = wear;
+            ep.wow = wow;
+            ep.flutter = flutter;
+            ep.stereoSpread = 0.0f;
+            ep.hiss = 0.0f;
+            ep.mix = 1.0f;
+
+            const int blk = 256;
+            const int totalSamples = static_cast<int> (testSr * 5.0);
+            std::vector<float> bl (blk), br (blk);
+            double phase = 0.0;
+            const double inc = dsp::kTwoPi * 220.0 / testSr;
+
+            float prev = 0.0f;
+            int lastCross = -1;
+            const double nomMs = 1000.0 / 220.0;
+            std::vector<double> periods;
+            periods.reserve (1200);
+            const int skip = static_cast<int> (testSr * 0.6);
+            int idx = 0;
+
+            for (int pos = 0; pos < totalSamples; pos += blk)
+            {
+                const int n = std::min (blk, totalSamples - pos);
+                for (int i = 0; i < n; ++i)
+                {
+                    const float s = static_cast<float> (std::sin (phase) * 0.5);
+                    phase += inc;
+                    if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                    bl[i] = s;
+                    br[i] = s;
+                }
+                echo.processBlock (bl.data (), br.data (), nullptr, nullptr, n, ep);
+                for (int i = 0; i < n; ++i, ++idx)
+                {
+                    const float cur = bl[i];
+                    if (idx > skip && prev <= 0.0f && cur > 0.0f)
+                    {
+                        if (lastCross >= 0)
+                        {
+                            const double pMs = 1000.0 * static_cast<double> (idx - lastCross) / testSr;
+                            if (pMs > 3.0 && pMs < 6.5) periods.push_back (pMs);
+                        }
+                        lastCross = idx;
+                    }
+                    prev = cur;
+                }
+            }
+
+            double sum = 0.0, sum2 = 0.0, maxDev = 0.0;
+            for (double v : periods)
+            {
+                sum += v;
+                sum2 += v * v;
+                maxDev = std::max (maxDev, std::fabs (v - nomMs));
+            }
+            const double mean = periods.empty () ? nomMs : (sum / static_cast<double> (periods.size ()));
+            const double var = periods.empty () ? 0.0 : std::max (0.0, sum2 / static_cast<double> (periods.size ()) - mean * mean);
+            outStdMs = std::sqrt (var);
+            outMaxDevMs = maxDev;
+
+            // Compare first 1s window vs second 1s window std (non-periodic breath)
+            const size_t win = std::min<size_t> (220, periods.size () / 4);
+            double w1 = 0.0, w2 = 0.0;
+            for (size_t i = 0; i < win; ++i)
+            {
+                w1 += std::fabs (periods[i] - mean);
+                w2 += std::fabs (periods[win * 2 + i] - mean);
+            }
+            outWinDiff = (win > 0) ? std::fabs (w1 - w2) / static_cast<double> (win) : 0.0;
+        };
+
+        double s44 = 0, s96 = 0, s192 = 0, d44 = 0, d96 = 0, d192 = 0, w44 = 0, w96 = 0, w192 = 0;
+        measureModStats (44100.0, 0.7f, 0.6f, 0.5f, TapeEchoMode::WarmRE201, s44, d44, w44);
+        measureModStats (96000.0, 0.7f, 0.6f, 0.5f, TapeEchoMode::WarmRE201, s96, d96, w96);
+        measureModStats (192000.0, 0.7f, 0.6f, 0.5f, TapeEchoMode::WarmRE201, s192, d192, w192);
+        check (s44 > 0.01 && s96 > 0.01 && s192 > 0.01, "P1-5: Organic modulation measurable across SR");
+        check (s96 / s44 > 0.5 && s96 / s44 < 2.0 && s192 / s44 > 0.5 && s192 / s44 < 2.0,
+               "P1-5: Modulation depth consistent across 44.1 / 96 / 192 kHz");
+        check (d44 < 0.35 && d96 < 0.35 && d192 < 0.35,
+               "P1-5: Pitch excursion bounded (no exaggerated artificial detuning)");
+        check (w44 > 0.0001, "P1-5: Modulation varies organically across windows (non-periodic)");
+        std::printf ("  [OK] P1-5 mod std ms: 44.1k=%.4f, 96k=%.4f, 192k=%.4f (maxDev=%.4f ms)\n",
+                     s44, s96, s192, d44);
+    }
+
+    // 6. P1-6: Gentle tape-input HPF attenuates sub-rumble without thinning bass/chords
+    {
+        TapeEchoParams hp;
+        hp.enabled = true;
+        hp.mode = TapeEchoMode::StudioClean;
+        hp.headCombo = 2; // H3 Long
+        hp.tempoSync = false;
+        hp.timeNorm = 0.2f;
+        hp.feedback = 0.0f;
+        hp.saturation = 0.0f;
+        hp.wear = 0.0f;
+        hp.wow = 0.0f;
+        hp.flutter = 0.0f;
+        hp.stereoSpread = 0.0f;
+        hp.hiss = 0.0f;
+        hp.mix = 1.0f;
+
+        auto pureWetRms = [&] (double freqHz) -> float {
+            std::vector<float> ol, or_;
+            runSine (hp, sr, freqHz, 0.25f, 36000, ol, or_);
+            double phase = 0.0;
+            const double inc = dsp::kTwoPi * freqHz / sr;
+            double sum = 0.0;
+            int n = 0;
+            for (int i = 0; i < 36000; ++i)
+            {
+                const float d = static_cast<float> (std::sin (phase) * 0.25);
+                phase += inc;
+                if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                if (i >= 20000)
+                {
+                    const float w = (ol[static_cast<size_t> (i)] - d * 0.58f) / 0.88f;
+                    sum += static_cast<double> (w) * w;
+                    ++n;
+                }
+            }
+            return static_cast<float> (std::sqrt (sum / std::max (1, n)));
+        };
+
+        const float r15 = pureWetRms (15.0);
+        const float r60 = pureWetRms (60.0);
+        const float r200 = pureWetRms (200.0);
+        const float subDb = 20.0f * std::log10 (std::max (1e-6f, r15) / std::max (1e-6f, r200));
+        const float bassDb = 20.0f * std::log10 (std::max (1e-6f, r60) / std::max (1e-6f, r200));
+        check (subDb < -6.0f, "P1-6: Tape-input HPF attenuates 15 Hz sub-rumble by >6 dB");
+        check (bassDb > -3.5f, "P1-6: Tape-input HPF preserves 60 Hz bass fundamental");
+        std::printf ("  [OK] P1-6 HPF vs 200Hz: 15Hz=%+.2f dB, 60Hz=%+.2f dB\n", subDb, bassDb);
+    }
+
+    // 7. P1-7: Hiss adapts to mode and Wear while preserving tails & clean decay
+    {
+        auto measureHissGap = [&] (TapeEchoMode mode, float wear) -> float {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams ep;
+            ep.enabled = true;
+            ep.mode = mode;
+            ep.headCombo = 2; // H3 Long
+            ep.tempoSync = false;
+            ep.timeNorm = 0.4f;
+            ep.feedback = 0.65f;
+            ep.saturation = 0.0f;
+            ep.wear = wear;
+            ep.wow = 0.0f;
+            ep.flutter = 0.0f;
+            ep.stereoSpread = 0.0f;
+            ep.hiss = 1.0f;
+            ep.mix = 1.0f;
+
+            std::vector<float> outNoHiss, outWithHiss;
+            auto run = [&] (float hissVal, std::vector<float>& dst) {
+                TapeEcho e;
+                e.prepare (sr);
+                TapeEchoParams p = ep;
+                p.hiss = hissVal;
+                dst.clear ();
+                for (int b = 0; b < 140; ++b)
+                {
+                    for (int i = 0; i < block; ++i)
+                    {
+                        const float s = (b < 2) ? (0.5f * std::sin (0.08f * (b * block + i))) : 0.0f;
+                        l[i] = s;
+                        r[i] = s;
+                    }
+                    e.processBlock (l.data (), r.data (), nullptr, nullptr, block, p);
+                    dst.insert (dst.end (), l.begin (), l.end ());
+                }
+            };
+            run (0.0f, outNoHiss);
+            run (1.0f, outWithHiss);
+            double sum = 0.0;
+            const int s0 = static_cast<int> (sr * 0.23);
+            const int s1 = static_cast<int> (sr * 0.29);
+            for (int i = s0; i < s1; ++i)
+            {
+                const double d = outWithHiss[static_cast<size_t> (i)] - outNoHiss[static_cast<size_t> (i)];
+                sum += d * d;
+            }
+            return static_cast<float> (std::sqrt (sum / std::max (1, s1 - s0)));
+        };
+
+        const float hClean = measureHissGap (TapeEchoMode::StudioClean, 0.8f);
+        const float hCass = measureHissGap (TapeEchoMode::AgedCassette, 0.8f);
+        const float hFresh = measureHissGap (TapeEchoMode::WarmRE201, 0.0f);
+        const float hWorn = measureHissGap (TapeEchoMode::WarmRE201, 1.0f);
+        check (hCass > hClean * 2.0f, "P1-7: Aged Cassette produces more hiss than Studio Clean");
+        check (hWorn > hFresh * 2.0f, "P1-7: Higher Wear increases tail hiss cleanly");
+        std::printf ("  [OK] P1-7 hiss gap RMS: clean=%.5f, cassette=%.5f, wear0=%.5f, wear1=%.5f\n",
+                     hClean, hCass, hFresh, hWorn);
+    }
+
+    // 8. P1-8: Bit-exact idle silence across all 4 modes at max extreme settings, reset(), and no denormals
+    {
+        for (int mode = 0; mode < 4; ++mode)
+        {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams ep;
+            ep.enabled = true;
+            ep.mode = static_cast<TapeEchoMode> (mode);
+            ep.headCombo = 4;
+            ep.feedback = 1.0f;
+            ep.saturation = 1.0f;
+            ep.wear = 1.0f;
+            ep.wow = 1.0f;
+            ep.flutter = 1.0f;
+            ep.stereoSpread = 1.0f;
+            ep.hiss = 1.0f;
+            ep.mix = 1.0f;
+
+            float idlePk = 0.0f;
+            for (int b = 0; b < 200; ++b)
+            {
+                std::fill (l.begin (), l.end (), 0.0f);
+                std::fill (r.begin (), r.end (), 0.0f);
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+                idlePk = std::max (idlePk, std::max (computePeak (l), computePeak (r)));
+            }
+            check (idlePk == 0.0f, "P1-8: Direct TapeEcho stays bit-exact silent at max extreme idle settings");
+
+            // Excite then reset -> bit-exact silent again
+            std::fill (l.begin (), l.end (), 0.7f);
+            std::fill (r.begin (), r.end (), -0.7f);
+            echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+            echo.reset ();
+            std::fill (l.begin (), l.end (), 0.0f);
+            std::fill (r.begin (), r.end (), 0.0f);
+            echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+            check (computePeak (l) == 0.0f && computePeak (r) == 0.0f,
+                   "P1-8: TapeEcho reset() restores bit-exact silence");
+        }
+
+        // Verify no denormals during post-impulse tail decay
+        TapeEcho echo;
+        echo.prepare (sr);
+        TapeEchoParams ep;
+        ep.enabled = true;
+        ep.mode = TapeEchoMode::WarmRE201;
+        ep.feedback = 0.3f;
+        ep.hiss = 0.2f;
+        ep.mix = 0.5f;
+        bool hasDenormal = false;
+        for (int b = 0; b < 400; ++b)
+        {
+            std::fill (l.begin (), l.end (), 0.0f);
+            std::fill (r.begin (), r.end (), 0.0f);
+            if (b == 0) { l[0] = 0.6f; r[0] = 0.6f; }
+            echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+            for (int i = 0; i < block; ++i)
+            {
+                if ((l[i] != 0.0f && std::fabs (l[i]) < 1.0e-18f) ||
+                    (r[i] != 0.0f && std::fabs (r[i]) < 1.0e-18f))
+                    hasDenormal = true;
+            }
+        }
+        check (!hasDenormal, "P1-8: TapeEcho output free of denormals during tail decay");
+    }
+
+    // 9. P1-9: Verify Mix law invariant: dry * (1 - mix * 0.42) + wet * mix * 0.88
+    {
+        auto measureMix = [&] (float mixVal) -> float {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams ep;
+            ep.enabled = true;
+            ep.mode = TapeEchoMode::StudioClean;
+            ep.headCombo = 2;
+            ep.feedback = 0.0f;
+            ep.saturation = 0.0f;
+            ep.wear = 0.0f;
+            ep.hiss = 0.0f;
+            ep.mix = mixVal;
+            float firstSample = 0.0f;
+            for (int b = 0; b < 40; ++b) // settle mix smoother
+            {
+                std::fill (l.begin (), l.end (), 0.0f);
+                std::fill (r.begin (), r.end (), 0.0f);
+                if (b == 39) { l[0] = 0.5f; r[0] = 0.5f; }
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+                if (b == 39) firstSample = l[0]; // before delay arrives, wet == 0
+            }
+            return firstSample;
+        };
+        const float m0 = measureMix (0.0f);
+        const float m32 = measureMix (0.32f);
+        const float m1 = measureMix (1.0f);
+        check (std::fabs (m0 - 0.5f) < 1e-4f, "P1-9: Mix=0 preserves exact dry gain (1.0)");
+        check (std::fabs (m32 - 0.5f * (1.0f - 0.32f * 0.42f)) < 1e-3f,
+               "P1-9: Mix=0.32 preserves exact dry law (1 - mix * 0.42)");
+        check (std::fabs (m1 - 0.5f * (1.0f - 0.42f)) < 1e-3f,
+               "P1-9: Mix=1.0 preserves exact dry law (0.58)");
+
+        // Verify wet scaling ratio (mix=0.32 vs mix=1.0 -> exact 0.32 ratio with 0.88 wet gain)
+        auto measureWetPeak = [&] (float mixVal) -> float {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams ep;
+            ep.enabled = true;
+            ep.mode = TapeEchoMode::StudioClean;
+            ep.headCombo = 2; // H3 Long
+            ep.tempoSync = false;
+            ep.timeNorm = 0.25f;
+            ep.feedback = 0.0f;
+            ep.saturation = 0.0f;
+            ep.wear = 0.0f;
+            ep.wow = 0.0f;
+            ep.flutter = 0.0f;
+            ep.stereoSpread = 0.0f;
+            ep.hiss = 0.0f;
+            ep.mix = mixVal;
+            float wetPk = 0.0f;
+            for (int b = 0; b < 120; ++b)
+            {
+                std::fill (l.begin (), l.end (), 0.0f);
+                std::fill (r.begin (), r.end (), 0.0f);
+                if (b == 40) { l[0] = 0.4f; r[0] = 0.4f; }
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+                if (b >= 45) wetPk = std::max (wetPk, computePeak (l));
+            }
+            return wetPk;
+        };
+        const float wp0 = measureWetPeak (0.0f);
+        const float wp32 = measureWetPeak (0.32f);
+        const float wp1 = measureWetPeak (1.0f);
+        check (wp0 < 1.0e-6f, "P1-9: Mix=0 emits effectively zero wet signal after smoother settles");
+        check (wp1 > 0.1f && std::fabs (wp32 / wp1 - 0.32f) < 0.01f,
+               "P1-9: Wet scaling matches mix * 0.88 linearity");
+    }
+
+    std::printf ("  [OK] P1 Tape Echo sonic fidelity characterization & regression suite verified\n");
+}
+
 } // namespace
 
 int main ()
@@ -1302,6 +2216,7 @@ int main ()
     testSecondPassAuditRegressions ();
     testIdleBitExactSilenceAndLifecycle ();
     testP0SoundIdentityFixes ();
+    testP1TapeEchoSonicFidelity ();
     std::printf ("=== Result: %d passed, %d failed ===\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
 }
