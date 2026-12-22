@@ -23,6 +23,7 @@ public:
     Steinberg::tresult PLUGIN_API initialize (Steinberg::FUnknown* context) override;
     Steinberg::tresult PLUGIN_API terminate () override;
     Steinberg::tresult PLUGIN_API setActive (Steinberg::TBool state) override;
+    Steinberg::tresult PLUGIN_API setProcessing (Steinberg::TBool state) override;
     Steinberg::tresult PLUGIN_API canProcessSampleSize (Steinberg::int32 symbolicSampleSize) override;
     Steinberg::tresult PLUGIN_API setupProcessing (Steinberg::Vst::ProcessSetup& newSetup) override;
     Steinberg::tresult PLUGIN_API setBusArrangements (Steinberg::Vst::SpeakerArrangement* inputs,
@@ -53,7 +54,9 @@ private:
     InstrumentEngine engine_ {};
     double sampleRate_ {44100.0};
     double lastHostBpm_ {110.0};
+    std::atomic<bool> isInitialized_ {false};
     std::atomic<bool> isActive_ {false};
+    std::atomic<bool> isProcessing_ {false};
     std::atomic<bool> replyingTelemetry_ {false};
 
     // Pre-allocated scratch buffers for kSample64 (double) and mono output conversion (zero alloc in process)
@@ -78,7 +81,7 @@ private:
     int32_t pendingLoopCount_ {0};
     bool hasPendingLoop_ {false};
     std::atomic<uint32_t> pendingStateSeq_ {0};
-    uint32_t appliedStateSeq_ {0};
+    std::atomic<uint32_t> appliedStateSeq_ {0};
 
     std::array<LoopChordEvent, kMaxLoopEvents> shadowLoopEvents_ {};
     int32_t shadowLoopCount_ {0};
