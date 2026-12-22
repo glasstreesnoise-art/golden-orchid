@@ -394,13 +394,15 @@ void PolySynthEngine::processBlock (float* outL, float* outR, int numSamples,
     for (int i = 0; i < numSamples; ++i)
     {
         const float level = levelSm_.process (params.level);
+        SynthParams smoothed = params;
+        smoothed.cutoff = cutoffSm_.process (dsp::clampf (params.cutoff, 0.0f, 1.0f));
         float sumL = 0.0f;
         float sumR = 0.0f;
 
         for (auto& v : voices_)
         {
             if (!v.active) continue;
-            const float s = renderVoice (v, params);
+            const float s = renderVoice (v, smoothed);
             const float panR = 0.5f * (1.0f + v.pan);
             const float panL = 1.0f - panR;
             sumL += s * panL * 1.4f;

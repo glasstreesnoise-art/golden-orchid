@@ -664,7 +664,9 @@ void InstrumentEngine::renderSubBlock (float* outL, float* outR, int n,
     synth_.processBlock (outL, outR, n, sp);
     bassSynth_.processBlock (outL, outR, n, bp);
 
-    // 5. Render Drum Sequencer + 6-Voice Drum Synth (with optional echo send)
+    // 5. Render Drum Sequencer + 6-Voice Drum Synth (dry kept separate so only drumSend feeds TapeEcho)
+    std::memset (drumDryL_.data (), 0, static_cast<size_t> (n) * sizeof (float));
+    std::memset (drumDryR_.data (), 0, static_cast<size_t> (n) * sizeof (float));
     const bool drumOn = params_[kDrumEnableId] >= 0.5;
     DrumTrigger drumTrigs[16];
     const int drumCount = drumSeq_.process (
@@ -677,12 +679,19 @@ void InstrumentEngine::renderSubBlock (float* outL, float* outR, int n,
     {
         drumSynth_.trigger (drumTrigs[i].voice, drumTrigs[i].velocity);
     }
-    drumSynth_.processBlock (outL, outR, drumSendL_.data (), drumSendR_.data (),
+    drumSynth_.processBlock (drumDryL_.data (), drumDryR_.data (), drumSendL_.data (), drumSendR_.data (),
                              n, static_cast<float> (params_[kDrumSendEchoId]), readDrumSynthParams ());
 
-    // 6. Signature Golden Tape Echo (inserts on harmonic bus + receives drum echo send!)
+    // 6. Signature Golden Tape Echo (inserts on harmonic bus + receives optional drum echo send only!)
     tapeEcho_.processBlock (outL, outR, drumSendL_.data (), drumSendR_.data (),
                             n, readTapeEchoParams (effBpm));
+
+    // Mix dry drum output back after TapeEcho and before PlateReverb
+    for (int i = 0; i < n; ++i)
+    {
+        outL[i] += drumDryL_[i];
+        outR[i] += drumDryR_[i];
+    }
 
     // 7. Stereo Plate/Spring Reverb
     reverb_.processBlock (outL, outR, n, readReverbParams ());

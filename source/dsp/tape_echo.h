@@ -62,13 +62,27 @@ private:
     dsp::OnePoleHP hpL_ {}, hpR_ {};
     dsp::OnePoleLP hissLp_ {};
 
-    // Smooth delay time & wow/flutter modulators
+    // Smooth delay time, filter cutoffs & wow/flutter modulators
     dsp::OnePoleSmoother delayMsSm_ {};
     dsp::OnePoleSmoother mixSm_ {};
+    dsp::OnePoleSmoother lpCutSm_ {};
+    dsp::OnePoleSmoother hpCutSm_ {};
+    bool filterCutInit_ {false};
+    float lastLpCut_ {-1.0f};
+    float lastHpCut_ {-1.0f};
+
     dsp::FastRng rng_ {};
     float wowPhase_ {0.0f};
     float flutterPhase_ {0.0f};
     float driftState_ {0.0f};
+    float driftLeak_ {0.0004f};
+    float driftNoiseGain_ {0.0018f};
+
+    // Tail-aware smooth hiss gating (preserves bit-exact idle silence without cutting tails)
+    float echoEnv_ {0.0f};
+    float hissGate_ {0.0f};
+    float hissAtkCoeff_ {0.005f};
+    float hissRelCoeff_ {0.0003f};
 
     float activity_ {0.0f};
 };

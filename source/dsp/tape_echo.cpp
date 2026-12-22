@@ -66,7 +66,27 @@ void TapeEcho::prepare (double sampleRate) noexcept
     delayMsSm_.reset (360.0f);
     mixSm_.setSampleRate (sampleRate_, 12.0f);
     mixSm_.reset (0.32f);
+    lpCutSm_.setSampleRate (sampleRate_, 18.0f);
+    hpCutSm_.setSampleRate (sampleRate_, 18.0f);
+    lpCutSm_.reset (5848.0f);
+    hpCutSm_.reset (182.2f);
     hissLp_.setCutoff (3200.0f, srF_);
+
+    // Exact sample-rate normalization for Ornstein-Uhlenbeck capstan drift (reference: 44.1 kHz)
+    constexpr double kRefSr = 44100.0;
+    constexpr double kRefLeak = 0.0004;
+    constexpr double kRefNoise = 0.0018;
+    const double leakRate = -kRefSr * std::log (1.0 - kRefLeak);
+    driftLeak_ = static_cast<float> (1.0 - std::exp (-leakRate / sampleRate_));
+    const double refDenom = 2.0 * kRefLeak - kRefLeak * kRefLeak;
+    const double curDenom = 2.0 * static_cast<double> (driftLeak_)
+                          - static_cast<double> (driftLeak_) * static_cast<double> (driftLeak_);
+    driftNoiseGain_ = static_cast<float> (kRefNoise * std::sqrt ((std::max) (0.0, curDenom / refDenom)));
+
+    // Smooth hiss gate coefficients (~5 ms attack, ~80 ms release)
+    hissAtkCoeff_ = static_cast<float> (1.0 - std::exp (-1.0 / (0.005 * sampleRate_)));
+    hissRelCoeff_ = static_cast<float> (1.0 - std::exp (-1.0 / (0.080 * sampleRate_)));
+
     reset ();
 }
 
@@ -79,9 +99,14 @@ void TapeEcho::reset () noexcept
     lpL_.reset (); lpR_.reset ();
     hpL_.reset (); hpR_.reset ();
     hissLp_.reset ();
+    filterCutInit_ = false;
+    lastLpCut_ = -1.0f;
+    lastHpCut_ = -1.0f;
     wowPhase_ = 0.0f;
     flutterPhase_ = 0.0f;
     driftState_ = 0.0f;
+    echoEnv_ = 0.0f;
+    hissGate_ = 0.0f;
     activity_ = 0.0f;
 }
 
@@ -153,12 +178,20 @@ void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, co
 
     // Progressive degradation filter cutoffs (higher wear -> darker, narrower vintage echo tails)
     const float wear = dsp::clampf (params.wear, 0.0f, 1.0f);
-    const float lpCut = dsp::clampf ((7800.0f - wear * 6100.0f) * modeLpScale, 650.0f, 13000.0f);
-    const float hpCut = modeHpHz + wear * 210.0f;
-    lpL_.setCutoff (lpCut, srF_);
-    lpR_.setCutoff (lpCut * 0.96f, srF_);
-    hpL_.setCutoff (hpCut, srF_);
-    hpR_.setCutoff (hpCut, srF_);
+    const float targetLpCut = dsp::clampf ((7800.0f - wear * 6100.0f) * modeLpScale, 650.0f, 13000.0f);
+    const float targetHpCut = modeHpHz + wear * 210.0f;
+    if (!filterCutInit_)
+    {
+        lpCutSm_.reset (targetLpCut);
+        hpCutSm_.reset (targetHpCut);
+        lpL_.setCutoff (targetLpCut, srF_);
+        lpR_.setCutoff (targetLpCut * 0.96f, srF_);
+        hpL_.setCutoff (targetHpCut, srF_);
+        hpR_.setCutoff (targetHpCut, srF_);
+        lastLpCut_ = targetLpCut;
+        lastHpCut_ = targetHpCut;
+        filterCutInit_ = true;
+    }
 
     const float safeFb = dsp::clampf (params.feedback, 0.0f, 1.0f);
     const float safeSat = dsp::clampf (params.saturation, 0.0f, 1.0f);
@@ -176,6 +209,18 @@ void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, co
     const float hissAmp = safeHiss * 0.0045f * (0.4f + wear * 1.2f);
     const float targetMix = active ? dsp::clampf (params.mix, 0.0f, 1.0f) : 0.0f;
 
+    // Input-driven echo tail decay estimator for smooth, non-self-latching hiss gating
+    float maxActiveRatio = 0.5f;
+    if (hc.h1Gain > 0.0f) maxActiveRatio = std::max (maxActiveRatio, hc.h1Ratio);
+    if (hc.h2Gain > 0.0f) maxActiveRatio = std::max (maxActiveRatio, hc.h2Ratio);
+    if (hc.h3Gain > 0.0f) maxActiveRatio = std::max (maxActiveRatio, hc.h3Ratio);
+    const float activeLoopSec = std::max (0.04f, targetMs * 0.001f * maxActiveRatio);
+    const float safeEffFb = std::clamp (fb, 0.0f, 0.99f);
+    const float envTauSec = (safeEffFb > 0.05f)
+        ? std::clamp (activeLoopSec / -std::log (safeEffFb), 0.06f, 4.0f)
+        : activeLoopSec;
+    const float envDecayCoeff = std::exp (-1.0f / (envTauSec * srF_));
+
     float blockPeak = 0.0f;
 
     for (int i = 0; i < numSamples; ++i)
@@ -185,17 +230,33 @@ void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, co
         const float inL = dryL + (extraSendL ? dsp::sanitizeSample (extraSendL[i]) : 0.0f);
         const float inR = dryR + (extraSendR ? dsp::sanitizeSample (extraSendR[i]) : 0.0f);
 
+        // Smooth degradation filter cutoff transitions (eliminates zipper noise on wear/mode changes)
+        const float curLpCut = lpCutSm_.process (targetLpCut);
+        if (std::fabs (curLpCut - lastLpCut_) > 0.1f)
+        {
+            lpL_.setCutoff (curLpCut, srF_);
+            lpR_.setCutoff (curLpCut * 0.96f, srF_);
+            lastLpCut_ = curLpCut;
+        }
+        const float curHpCut = hpCutSm_.process (targetHpCut);
+        if (std::fabs (curHpCut - lastHpCut_) > 0.1f)
+        {
+            hpL_.setCutoff (curHpCut, srF_);
+            hpR_.setCutoff (curHpCut, srF_);
+            lastHpCut_ = curHpCut;
+        }
+
         // Smooth tape transport speed glide
         const float curMs = delayMsSm_.process (targetMs);
         const float baseSamples = curMs * 0.001f * srF_;
 
-        // Dual LFO + organic random capstan drift
+        // Dual LFO + sample-rate normalized organic random capstan drift
         wowPhase_ += wowInc;
         if (wowPhase_ > dsp::kTwoPiF) wowPhase_ -= dsp::kTwoPiF;
         flutterPhase_ += flutterInc;
         if (flutterPhase_ > dsp::kTwoPiF) flutterPhase_ -= dsp::kTwoPiF;
 
-        driftState_ += (rng_.nextBipolar () * 0.0018f - driftState_ * 0.0004f);
+        driftState_ = dsp::sanitizeSample (driftState_ + rng_.nextBipolar () * driftNoiseGain_ - driftState_ * driftLeak_);
         const float modSamples = std::sin (wowPhase_) * wowDepthSamples
                                + std::sin (flutterPhase_) * flutterDepthSamples
                                + driftState_ * srF_ * 0.002f * wear;
@@ -228,14 +289,24 @@ void TapeEcho::processBlock (float* ioL, float* ioR, const float* extraSendL, co
         float fbL = lpL_.process (hpL_.process (wetL * (1.0f - modeCross) + wetR * modeCross));
         float fbR = lpR_.process (hpR_.process (wetR * (1.0f - modeCross) + wetL * modeCross));
 
-        const bool hasInput = (std::fabs (inL) > 1.0e-6f || std::fabs (inR) > 1.0e-6f);
-        if (hissAmp > 0.00001f && active && hasInput)
+        // Smooth hiss gating follows input activity + decaying feedback tail (bit-exact silent at idle, no self-latching)
+        const float inPeak = std::max (std::fabs (inL), std::fabs (inR));
+        echoEnv_ = std::max (inPeak, echoEnv_ * envDecayCoeff);
+        if (echoEnv_ < 1.0e-7f) echoEnv_ = 0.0f;
+
+        const bool hissEnabled = (hissAmp > 0.00001f && active);
+        const float targetGate = hissEnabled ? dsp::clampf (echoEnv_ / 0.01f, 0.0f, 1.0f) : 0.0f;
+        const float gCoeff = (targetGate > hissGate_) ? hissAtkCoeff_ : hissRelCoeff_;
+        hissGate_ += gCoeff * (targetGate - hissGate_);
+        if (targetGate == 0.0f && hissGate_ < 1.0e-5f) hissGate_ = 0.0f;
+
+        if (hissGate_ > 0.0f && hissEnabled)
         {
-            const float hiss = hissLp_.process (rng_.nextBipolar ()) * hissAmp;
+            const float hiss = hissLp_.process (rng_.nextBipolar ()) * hissAmp * hissGate_;
             fbL += hiss;
             fbR -= hiss * 0.85f;
         }
-        else if (!hasInput)
+        else if (hissGate_ == 0.0f)
         {
             hissLp_.reset ();
         }

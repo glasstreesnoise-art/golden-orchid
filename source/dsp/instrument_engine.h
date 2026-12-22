@@ -104,6 +104,8 @@ private:
     PlateReverb reverb_ {};
 
     // Pre-allocated scratch buffers (zero alloc on audio thread!)
+    std::array<float, kScratchSize> drumDryL_ {};
+    std::array<float, kScratchSize> drumDryR_ {};
     std::array<float, kScratchSize> drumSendL_ {};
     std::array<float, kScratchSize> drumSendR_ {};
 

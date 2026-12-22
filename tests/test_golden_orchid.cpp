@@ -1023,6 +1023,263 @@ void testIdleBitExactSilenceAndLifecycle ()
     std::printf ("  [OK] Bit-exact idle silence & repeated prepare/reset lifecycle verified\n");
 }
 
+void testP0SoundIdentityFixes ()
+{
+    constexpr double sr = 48000.0;
+    constexpr int block = 256;
+    std::vector<float> l (block), r (block);
+
+    // 1. P0-1: Drum dry path bypasses TapeEcho; only kDrumSendEchoId feeds the echo
+    {
+        auto renderDrums = [&] (double sendAmt, double echoMix, std::vector<float>& outL, std::vector<float>& outR) {
+            InstrumentEngine eng;
+            eng.prepare (sr, block);
+            eng.setParameter (kSynthLevelId, 0.0);
+            eng.setParameter (kBassModeId, 0.0);
+            eng.setParameter (kReverbMixId, 0.0);
+            eng.setParameter (kDrumEnableId, 1.0);
+            eng.setParameter (kDrumPatternId, stepToNorm (0, 19));
+            eng.setParameter (kDrumLevelId, 0.25);
+            eng.setParameter (kDrumReverbId, 0.0);
+            eng.setParameter (kDrumSendEchoId, sendAmt);
+            eng.setParameter (kEchoEnableId, 1.0);
+            eng.setParameter (kEchoSyncId, 0.0);
+            eng.setParameter (kEchoTimeId, 0.45); // ~200 ms free delay
+            eng.setParameter (kEchoHeadModeId, stepToNorm (2, 10)); // H3 Long
+            eng.setParameter (kEchoFeedbackId, 0.50);
+            eng.setParameter (kEchoSatId, 0.0);
+            eng.setParameter (kEchoWearId, 0.0);
+            eng.setParameter (kEchoHissId, 0.0);
+            eng.setParameter (kEchoMixId, echoMix);
+
+            constexpr int kBlocks = 120; // ~0.64s
+            outL.clear (); outR.clear ();
+            outL.reserve (static_cast<size_t> (kBlocks * block));
+            outR.reserve (static_cast<size_t> (kBlocks * block));
+            for (int b = 0; b < kBlocks; ++b)
+            {
+                eng.processBlock (l.data (), r.data (), block, 120.0, true);
+                outL.insert (outL.end (), l.begin (), l.end ());
+                outR.insert (outR.end (), r.begin (), r.end ());
+            }
+        };
+
+        std::vector<float> dryMix0L, dryMix0R, dryMix1L, dryMix1R;
+        std::vector<float> sendHalfL, sendHalfR, sendFullL, sendFullR;
+        renderDrums (0.0, 0.0, dryMix0L, dryMix0R);
+        renderDrums (0.0, 1.0, dryMix1L, dryMix1R);
+        renderDrums (0.5, 1.0, sendHalfL, sendHalfR);
+        renderDrums (1.0, 1.0, sendFullL, sendFullR);
+
+        float bleedDiff = 0.0f;
+        float wetHalfPk = 0.0f;
+        float wetFullPk = 0.0f;
+        for (size_t i = 0; i < dryMix0L.size (); ++i)
+        {
+            bleedDiff = std::max (bleedDiff, std::fabs (dryMix1L[i] - dryMix0L[i]));
+            bleedDiff = std::max (bleedDiff, std::fabs (dryMix1R[i] - dryMix0R[i]));
+            wetHalfPk = std::max (wetHalfPk, std::fabs (sendHalfL[i] - dryMix0L[i]));
+            wetFullPk = std::max (wetFullPk, std::fabs (sendFullL[i] - dryMix0L[i]));
+        }
+
+        const float ratio = wetFullPk / std::max (1.0e-6f, wetHalfPk);
+        check (computePeak (dryMix0L) > 0.05f, "P0-1: Drums audible dry with kDrumSendEchoId=0");
+        check (bleedDiff == 0.0f, "P0-1: Bit-exact zero drum bleed into TapeEcho when kDrumSendEchoId=0");
+        check (wetHalfPk > 0.01f && ratio > 1.85f && ratio < 2.15f,
+               "P0-1: kDrumSendEchoId scales echo wet signal linearly (~2x for 1.0 vs 0.5, no double injection)");
+        std::printf ("  [OK] P0-1 drum bleed=%.6f, wetHalf=%.4f, wetFull=%.4f, ratio=%.3f\n",
+                     bleedDiff, wetHalfPk, wetFullPk, ratio);
+    }
+
+    // 2. P0-2: TapeEcho driftState_ normalized across sample rates (comparable modulation excursion)
+    {
+        auto measureDriftStdMs = [] (double testSr) -> double {
+            TapeEcho echo;
+            echo.prepare (testSr);
+            TapeEchoParams ep;
+            ep.enabled = true;
+            ep.mode = TapeEchoMode::StudioClean;
+            ep.headCombo = 2; // H3 Long
+            ep.tempoSync = false;
+            ep.timeNorm = 0.25f;
+            ep.feedback = 0.0f;
+            ep.saturation = 0.0f;
+            ep.wear = 1.0f;
+            ep.wow = 0.0f;
+            ep.flutter = 0.0f;
+            ep.stereoSpread = 0.0f;
+            ep.hiss = 0.0f;
+            ep.mix = 1.0f;
+
+            const int blk = 256;
+            const int totalBlocks = static_cast<int> ((testSr * 3.0) / blk);
+            std::vector<float> bl (blk), br (blk);
+            double phase = 0.0;
+            const double inc = dsp::kTwoPi * 220.0 / testSr;
+
+            float prev = 0.0f;
+            int lastCross = -1;
+            double sumP = 0.0, sumP2 = 0.0;
+            int countP = 0;
+            int sampleIdx = 0;
+            const int skipSamples = static_cast<int> (testSr * 0.6);
+
+            for (int b = 0; b < totalBlocks; ++b)
+            {
+                for (int i = 0; i < blk; ++i)
+                {
+                    const float s = static_cast<float> (std::sin (phase) * 0.5);
+                    phase += inc;
+                    if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                    bl[i] = s;
+                    br[i] = s;
+                }
+                echo.processBlock (bl.data (), br.data (), nullptr, nullptr, blk, ep);
+                for (int i = 0; i < blk; ++i, ++sampleIdx)
+                {
+                    const float cur = bl[i];
+                    if (sampleIdx > skipSamples && prev <= 0.0f && cur > 0.0f)
+                    {
+                        if (lastCross >= 0)
+                        {
+                            const double pMs = 1000.0 * static_cast<double> (sampleIdx - lastCross) / testSr;
+                            if (pMs > 3.0 && pMs < 6.5)
+                            {
+                                sumP += pMs;
+                                sumP2 += pMs * pMs;
+                                ++countP;
+                            }
+                        }
+                        lastCross = sampleIdx;
+                    }
+                    prev = cur;
+                }
+            }
+            if (countP < 10) return 0.0;
+            const double mean = sumP / countP;
+            const double var = std::max (0.0, sumP2 / countP - mean * mean);
+            return std::sqrt (var);
+        };
+
+        const double j44 = measureDriftStdMs (44100.0);
+        const double j96 = measureDriftStdMs (96000.0);
+        const double j192 = measureDriftStdMs (192000.0);
+        check (j44 > 0.005 && j96 > 0.005 && j192 > 0.005,
+               "P0-2: TapeEcho drift produces measurable modulation at 44.1/96/192 kHz");
+        const double r96 = j96 / std::max (1e-6, j44);
+        const double r192 = j192 / std::max (1e-6, j44);
+        check (r96 > 0.5 && r96 < 2.0 && r192 > 0.5 && r192 < 2.0,
+               "P0-2: TapeEcho drift modulation remains consistent across sample rates");
+        std::printf ("  [OK] P0-2 drift jitter ms: 44.1k=%.4f, 96k=%.4f, 192k=%.4f\n", j44, j96, j192);
+    }
+
+    // 3. P0-3: PolySynth cutoffSm_ and TapeEcho filter cutoff smoothing stay click-free & finite
+    {
+        PolySynthEngine synth;
+        synth.prepare (sr);
+        SynthParams sp;
+        sp.engine = SynthEngineType::VirtualAnalog;
+        sp.cutoff = 0.08f;
+        sp.reso = 0.35f;
+        sp.attack = 0.01f;
+        sp.sustain = 0.9f;
+        synth.noteOn (48, 0.9f, sp);
+
+        std::fill (l.begin (), l.end (), 0.0f);
+        std::fill (r.begin (), r.end (), 0.0f);
+        for (int b = 0; b < 20; ++b)
+            synth.processBlock (l.data (), r.data (), block, sp);
+
+        // Abrupt cutoff jump 0.08 -> 0.98
+        sp.cutoff = 0.98f;
+        std::fill (l.begin (), l.end (), 0.0f);
+        std::fill (r.begin (), r.end (), 0.0f);
+        synth.processBlock (l.data (), r.data (), block, sp);
+        float maxDelta = 0.0f;
+        for (int i = 1; i < block; ++i)
+            maxDelta = std::max (maxDelta, std::fabs (l[i] - l[i - 1]));
+        check (allFinite (l) && maxDelta < 0.25f, "P0-3: PolySynth cutoffSm_ prevents hard jump spike");
+
+        TapeEcho echo;
+        echo.prepare (sr);
+        TapeEchoParams ep;
+        ep.enabled = true;
+        ep.mix = 0.6f;
+        ep.feedback = 0.6f;
+        float maxPk = 0.0f;
+        for (int b = 0; b < 40; ++b)
+        {
+            ep.wear = (b % 2 == 0) ? 0.0f : 1.0f;
+            ep.mode = static_cast<TapeEchoMode> (b % 4);
+            std::fill (l.begin (), l.end (), 0.15f * std::sin (b * 0.5f));
+            std::fill (r.begin (), r.end (), 0.15f * std::sin (b * 0.5f));
+            echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+            check (allFinite (l) && allFinite (r), "P0-3: TapeEcho wear/mode smoothing finite");
+            maxPk = std::max (maxPk, std::max (computePeak (l), computePeak (r)));
+        }
+        check (maxPk <= 1.2f, "P0-3: TapeEcho wear/mode smoothing stays bounded");
+    }
+
+    // 4. P0-4: Tail-aware hiss stays alive during active echo tail after input stops,
+    //          then decays cleanly to silence (no self-latching)
+    {
+        auto runHissCase = [&] (float hissAmt, float fbAmt, int totalBlocks, std::vector<float>& outAll) {
+            TapeEcho echo;
+            echo.prepare (sr);
+            TapeEchoParams ep;
+            ep.enabled = true;
+            ep.mode = TapeEchoMode::WarmRE201;
+            ep.headCombo = 2; // H3 Long
+            ep.tempoSync = false;
+            ep.timeNorm = 0.4f; // ~200 ms
+            ep.feedback = fbAmt;
+            ep.saturation = 0.2f;
+            ep.wear = 0.8f;
+            ep.wow = 0.0f;
+            ep.flutter = 0.0f;
+            ep.stereoSpread = 0.0f;
+            ep.hiss = hissAmt;
+            ep.mix = 1.0f;
+
+            outAll.clear ();
+            outAll.reserve (static_cast<size_t> (totalBlocks * block));
+            for (int b = 0; b < totalBlocks; ++b)
+            {
+                for (int i = 0; i < block; ++i)
+                {
+                    // Short 10 ms tone burst strictly in the first 2 blocks
+                    const float s = (b < 2) ? (0.5f * std::sin (0.08f * (b * block + i))) : 0.0f;
+                    l[i] = s;
+                    r[i] = s;
+                }
+                echo.processBlock (l.data (), r.data (), nullptr, nullptr, block, ep);
+                for (float s : l) outAll.push_back (s);
+            }
+        };
+
+        std::vector<float> noHiss, withHiss;
+        runHissCase (0.0f, 0.65f, 160, noHiss);   // ~0.85s
+        runHissCase (1.0f, 0.65f, 160, withHiss);
+        // Check strictly in silent-input gap between repeat 1 (~0.17s) and repeat 2 (~0.34s)
+        float maxGapDiff = 0.0f;
+        const int s0 = static_cast<int> (sr * 0.23);
+        const int s1 = static_cast<int> (sr * 0.29);
+        for (int i = s0; i < s1 && i < static_cast<int> (noHiss.size ()); ++i)
+            maxGapDiff = std::max (maxGapDiff, std::fabs (withHiss[i] - noHiss[i]));
+        check (maxGapDiff > 1.0e-4f, "P0-4: Hiss remains smoothly active during echo tail after input stops");
+
+        // Verify no self-latching after 10 seconds with moderate fb=0.30 and max hiss=1.0
+        std::vector<float> longTail;
+        runHissCase (1.0f, 0.30f, 1875, longTail); // 10s
+        float finalPk = 0.0f;
+        for (size_t i = longTail.size () - 4096; i < longTail.size (); ++i)
+            finalPk = std::max (finalPk, std::fabs (longTail[i]));
+        check (finalPk < 1.0e-5f, "P0-4: Hiss tail decays cleanly to silence without self-latching");
+    }
+
+    std::printf ("  [OK] P0 sound identity fixes verified (drum send, drift SR, smoothing, tail hiss gate)\n");
+}
+
 } // namespace
 
 int main ()
@@ -1044,6 +1301,7 @@ int main ()
     testLifecycleResetAndPanic ();
     testSecondPassAuditRegressions ();
     testIdleBitExactSilenceAndLifecycle ();
+    testP0SoundIdentityFixes ();
     std::printf ("=== Result: %d passed, %d failed ===\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
 }
