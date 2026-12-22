@@ -40,8 +40,8 @@ public:
     void detachController () noexcept;
 
 private:
-    static constexpr int kWidth = 1120;
-    static constexpr int kHeight = 680;
+    static constexpr int kWidth = 1200;
+    static constexpr int kHeight = 780;
     static constexpr UINT_PTR kTimerId = 1001;
 
     enum class CtrlKind
@@ -63,7 +63,7 @@ private:
         CtrlKind kind;
         D2D1_RECT_F rect;
         uint32_t paramId;
-        int extra;          // step value / key midi / tab index / preset index
+        int extra;          // step value / key midi / tab index / preset index / knob style (1=compact, 2=deck)
         const char* label;
         bool isBlackKey {false};
     };
@@ -85,8 +85,18 @@ private:
     void drawText (const char* text, const D2D1_RECT_F& r, IDWriteTextFormat* fmt,
                    UINT32 rgb, float alpha = 1.0f,
                    DWRITE_TEXT_ALIGNMENT hAlign = DWRITE_TEXT_ALIGNMENT_CENTER);
+    void drawWalnutCabinet ();
+    void drawBrassScrew (float cx, float cy, float radius);
+    void drawPanelCard (const D2D1_RECT_F& r, float rad, UINT32 strokeCol, float strokeAlpha = 1.0f, bool cornerTicks = false);
+    void drawOledBezel (const D2D1_RECT_F& r, float rad, UINT32 strokeCol);
+    void drawOrchidPetal (float cx, float cy, float scale, float angleRad,
+                          float length, float width, float curveOffset,
+                          UINT32 fillCol, UINT32 veinCol, UINT32 rimCol, float alpha = 1.0f);
+    void drawGoldenOrchidEmblem (float cx, float cy, float scale, float glow, bool withMedallion);
     void drawKnob (const Control& c, double normVal, bool big);
-    void drawTapeReel (float cx, float cy, float radius, float angleRad, float glow);
+    void drawTapeReel (float cx, float cy, float radius, float tapeFill, float angleRad, float glow);
+    void drawSegmentedVu (float x, float y, float w, float barH, float peak);
+    void drawSpringCoil (const D2D1_RECT_F& r, float amount);
 
     // Input helpers
     int hitTest (float x, float y) const;
@@ -111,15 +121,22 @@ private:
     ID2D1Factory* d2dFactory_ {nullptr};
     ID2D1DCRenderTarget* rt_ {nullptr};
     ID2D1SolidColorBrush* brush_ {nullptr};
+    ID2D1LinearGradientBrush* gradWalnut_ {nullptr};
+    ID2D1LinearGradientBrush* gradFaceplate_ {nullptr};
+    ID2D1LinearGradientBrush* gradBrass_ {nullptr};
+    ID2D1LinearGradientBrush* gradOledSheen_ {nullptr};
+    ID2D1RadialGradientBrush* gradOrchidGlow_ {nullptr};
     IDWriteFactory* dwFactory_ {nullptr};
     IDWriteTextFormat* fmtTitle_ {nullptr};
     IDWriteTextFormat* fmtChord_ {nullptr};
     IDWriteTextFormat* fmtLabel_ {nullptr};
     IDWriteTextFormat* fmtSmall_ {nullptr};
+    IDWriteTextFormat* fmtMicro_ {nullptr};
     IDWriteTextFormat* fmtValue_ {nullptr};
+    IDWriteTextFormat* fmtValueSm_ {nullptr};
     IDWriteTextFormat* fmtBtn_ {nullptr};
 
-    int activeTab_ {0}; // 0=Synth&Bass, 1=TapeEcho, 2=Loop&Drums, 3=Presets&MIDI
+    int activeTab_ {0}; // 0=Synth&Bass, 1=Looper&Drums, 2=Presets&MIDI (Tape Echo permanently visible)
     std::vector<Control> controls_;
 
     // Interaction state
